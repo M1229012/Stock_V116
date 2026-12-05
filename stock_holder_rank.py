@@ -4,7 +4,6 @@
 =====================================================
 
 部署重點：
-1. 讀取 TDCC 最新一期全市場 CSV，並接續 Google Sheet 已保存的比例歷史。
 1. 由 TDCC 官方 HTTPS 入口讀取最新一期全市場資料，並接續 Google Sheet 已保存的比例歷史。
 2. TDCC 暫不可用或缺可比較歷史時，使用 PSCNet / MoneyDJ Stock-Chip0007 備援。
    PSCNet 仍由原有 API 網址快取抓資料，股價由 yfinance 提供。
@@ -104,7 +103,6 @@ PSCNET_MAX_ATTEMPTS = 3
 PSCNET_MAX_COOLDOWN_SEC = 900
 PSCNET_THROTTLE_EVENT_LIMIT = 3
 PSCNET_CONSECUTIVE_UPSTREAM_LIMIT = 8
-TDCC_CSV_URL = "https://opendata.tdcc.com.tw/getOD.ashx?id=1-5"
 TDCC_ENDPOINTS = (
     ("OpenAPI", "https://openapi.tdcc.com.tw/v1/opendata/1-5"),
     ("開放資料 CSV", "https://opendata.tdcc.com.tw/getOD.ashx?id=1-5"),
@@ -1400,14 +1398,6 @@ def check_pscnet_backup_freshness(stock_df, cache, expected_date):
     raise RuntimeError(f"PSCNet 備援的上市、上櫃樣本仍為舊期（最近 {max(dates)}），停止推播。")
 
 
-def download_tdcc_snapshot(expected_date=None):
-    response = requests.get(TDCC_CSV_URL, timeout=(8, 30))
-    response.raise_for_status()
-    frame = pd.read_csv(BytesIO(response.content), encoding="utf-8-sig", dtype=str)
-    columns = {"資料日期", "證券代號", "持股分級", "人數", "股數"}
-    if frame.empty or not columns.issubset(frame.columns):
-        raise RuntimeError("TDCC CSV 為空或缺少必要欄位")
-    raw_dates = frame["資料日期"].dropna().str.strip().unique()
 def fetch_tdcc_response(url):
     # requests 預設會跟著 HTTPS → HTTP 的轉址走。集保入口返回首頁時改試下一個端點。
     for _ in range(3):
@@ -1470,12 +1460,8 @@ def parse_tdcc_snapshot(content):
     frame = frame[list(TDCC_REQUIRED_COLUMNS)].astype("string")
     raw_dates = frame["資料日期"].dropna().str.strip().str.replace(r"[-/]", "", regex=True).unique()
     if len(raw_dates) != 1 or frame["資料日期"].isna().any() or not re.fullmatch(r"[0-9]{8}", raw_dates[0]):
-        raise RuntimeError("TDCC CSV 缺少單一有效資料日期")
         raise RuntimeError(f"{file_type} 缺少單一有效資料日期")
     data_date = datetime.strptime(raw_dates[0], "%Y%m%d").date().isoformat()
-    require_current_holder_date(data_date, expected_date)
-    log(f"TDCC CSV 資料日期 {data_date}，共 {len(frame):,} 列")
-    return frame, data_date
     codes = frame["證券代號"].str.strip()
     short = codes.str.fullmatch(r"[0-9]{1,3}", na=False)
     frame["證券代號"] = codes.mask(short, codes.str.zfill(4))
@@ -2779,12 +2765,6 @@ def push_rank_to_dc(dry_run=False, expected_date=None):
     if dry_run:
         log("乾跑模式：唯讀 Google Sheet，略過 Selenium 快取補寫與 Discord 推播。")
 
-    snapshot = None
-    try:
-        snapshot, tdcc_date = download_tdcc_snapshot(expected_date)
-    except (requests.exceptions.RequestException, ValueError, RuntimeError) as error:
-        log(f"TDCC 暫不可用：{error}。使用 PSCNet 備援。")
-
     sh = connect_google_sheet()
     ratio_titles = {(400, "上市"): LISTED_RATIO_SHEET_NAME, (400, "上櫃"): OTC_RATIO_SHEET_NAME,
                     (1000, "上市"): LISTED_RATIO_1000_SHEET_NAME, (1000, "上櫃"): OTC_RATIO_1000_SHEET_NAME}
@@ -2798,17 +2778,14 @@ def push_rank_to_dc(dry_run=False, expected_date=None):
     tdcc_history = hist_map = None
     cache_errors = pscnet_errors = ()
     source = "TDCC"
-    if snapshot is not None:
     try:
         tdcc_history, tdcc_date = download_tdcc_snapshot(expected_date, stock_df)
     except RuntimeError:
         log("TDCC 的 HTTPS 入口均未取得本期完整資料，使用 PSCNet 備援。")
     else:
         try:
-            tdcc_history = build_tdcc_history(snapshot, tdcc_date, stock_df)
             hist_map, display_date = build_current_histories(tdcc_history, stock_df, saved, source)
         except RuntimeError as error:
-            log(f"TDCC 暫無法成榜：{error}。使用 PSCNet 備援。")
             log(f"TDCC 歷史暫無法成榜：{error}。使用 PSCNet 補歷史。")
 
     if hist_map is None:
@@ -2928,7 +2905,6 @@ if __name__ == "__main__":
     expected = args.expected_date.isoformat() if args.expected_date else None
     if args.pscnet_check:
         raise SystemExit(check_pscnet_codes(args.pscnet_check))
-    push_rank_to_dc(dry_run=args.dry_run, expected_date=args.expected_date.isoformat() if args.expected_date else None)
     if args.tdcc_check:
         try:
             download_tdcc_snapshot(expected)
