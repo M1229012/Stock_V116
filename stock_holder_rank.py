@@ -1,14 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-每週大股東籌碼強勢榜 Top20｜400 / 1000 張｜PSCNet / MoneyDJ 正式部署版
+每週大股東籌碼強勢榜 Top20｜400 / 1000 張｜TDCC 優先、PSCNet 備援
 =====================================================
 
 部署重點：
-1. 資料邏輯改用 PSCNet / MoneyDJ Stock-Chip0007 JSON。
-2. 使用 ThreadPoolExecutor 多執行緒加速：
-   - 補 Stock-Chip0007 API URL 快取
-   - requests 抓 60 週股權分散歷史
-   - yfinance 抓 Top20 股價
+1. 讀取 TDCC 最新一期全市場 CSV，並接續 Google Sheet 已保存的比例歷史。
+2. TDCC 暫不可用或缺可比較歷史時，使用 PSCNet / MoneyDJ Stock-Chip0007 備援。
+   PSCNet 仍由原有 API 網址快取抓資料，股價由 yfinance 提供。
 3. Google Sheet 使用原本程式設定：
    - SHEET_NAME 預設：台股注意股資料庫_V33
    - HOLDER_HISTORY_SHEET_NAME 預設：每週大戶排行紀錄
@@ -46,7 +44,7 @@ from contextlib import ExitStack
 from io import StringIO, BytesIO
 from itertools import zip_longest
 from pathlib import Path
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time as day_time, timedelta, timezone
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from email.utils import parsedate_to_datetime
 from threading import Condition, Lock, local
@@ -104,6 +102,8 @@ PSCNET_MAX_ATTEMPTS = 3
 PSCNET_MAX_COOLDOWN_SEC = 900
 PSCNET_THROTTLE_EVENT_LIMIT = 3
 PSCNET_CONSECUTIVE_UPSTREAM_LIMIT = 8
+TDCC_CSV_URL = "https://opendata.tdcc.com.tw/getOD.ashx?id=1-5"
+TAIPEI_TZ = timezone(timedelta(hours=8))
 PRICE_WORKERS = int(os.getenv("PRICE_WORKERS", "18"))
 # Selenium 在 GitHub runner 上太多執行緒容易只有部分 worker 成功。
 # 預設改成 2 個 worker，穩定性優先；要加速可在 GitHub env 調高。
@@ -405,6 +405,13 @@ def get_or_create_ws(sh, title, headers, rows=2000, cols=None):
     return ws
 
 
+def open_optional_worksheet(sh, title):
+    try:
+        return sh.worksheet(title)
+    except gspread.exceptions.WorksheetNotFound:
+        return None
+
+
 def overwrite_ws(ws, headers, rows):
     values = [headers] + rows
     ws.clear()
@@ -465,8 +472,9 @@ def stock_list_from_ratio_sheet(ws, market):
         name = clean_text(row[idx_name] if idx_name < len(row) else "")
         category = clean_text(row[idx_cat] if idx_cat is not None and idx_cat < len(row) else "-")
 
-        if not (len(code) == 4 and code.isdigit()):
+        if not re.fullmatch(r"[0-9]{1,4}", code):
             continue
+        code = code.zfill(4)
         if not name:
             name = code
 
@@ -599,13 +607,8 @@ def fetch_isin_stock_list(market):
 
 def fetch_all_stock_list(listed_ratio_ws=None, otc_ratio_ws=None, api_cache=None):
     api_cache = api_cache or {}
-
-    if listed_ratio_ws is None or otc_ratio_ws is None:
-        listed = fetch_isin_stock_list("上市")
-        otc = fetch_isin_stock_list("上櫃")
-    else:
-        listed = fetch_stock_list_one_market_with_fallback("上市", listed_ratio_ws, api_cache)
-        otc = fetch_stock_list_one_market_with_fallback("上櫃", otc_ratio_ws, api_cache)
+    listed = fetch_stock_list_one_market_with_fallback("上市", listed_ratio_ws, api_cache)
+    otc = fetch_stock_list_one_market_with_fallback("上櫃", otc_ratio_ws, api_cache)
 
     out = pd.concat([listed, otc], ignore_index=True)
     out = out.drop_duplicates(subset=["代號", "市場"]).reset_index(drop=True)
@@ -1339,6 +1342,105 @@ def validate_pscnet_rank_coverage(stock_df, history):
         raise RuntimeError(f"PSCNet 有 {missing} 檔缺少最近兩期資料，超過上限 {MAX_ALLOWED_REQUEST_ERRORS}，停止推播。")
 
 
+def require_current_holder_date(data_date, expected_date=None, now=None):
+    now = now or datetime.now(TAIPEI_TZ)
+    actual = date.fromisoformat(data_date)
+    today = now.date()
+    if actual > today:
+        raise RuntimeError(f"資料日期 {actual} 晚於台灣當日 {today}")
+    if expected_date:
+        if actual != date.fromisoformat(expected_date):
+            raise RuntimeError(f"資料日期 {actual} 與指定期別 {expected_date} 不符")
+        return
+
+    monday = today - timedelta(days=today.weekday())
+    if today.weekday() < 4 or (today.weekday() == 4 and now.time() < day_time(13, 30)):
+        monday -= timedelta(days=7)
+    if actual < monday:
+        raise RuntimeError(f"資料仍停在 {actual}，需 {monday} 起的統計期別")
+
+
+def check_pscnet_backup_freshness(stock_df, cache, expected_date):
+    # 各市場少量抽查。只有兩個市場的樣本都成功且全部過期，才跳過全市場重抓。
+    pacer = make_pscnet_pacer()
+    dates = []
+    candidates = {"上市": ["2330", "2317"], "上櫃": ["6488", "5347"]}
+    with requests.Session() as session:
+        for market, preferred in candidates.items():
+            pool = stock_df[stock_df["市場"].eq(market)].to_dict("records")
+            pool.sort(key=lambda row: row["代號"] not in preferred)
+            probes = [row for row in pool if cache.get(f"{row['代號']}.{row['suffix']}")][:2]
+            if len(probes) < 2:
+                return
+            for meta in probes:
+                try:
+                    rows = fetch_pscnet_stock(meta, cache, session, pacer, attempts=1)
+                except PSCNetError as error:
+                    log(f"PSCNet 備援抽查 {meta['代號']}：{error}")
+                    if pacer.throttle_events or pacer.stop_reason:
+                        raise RuntimeError("PSCNet 備援抽查出現限流，停止推播。") from error
+                    return
+                latest = max(row["資料日期"] for row in rows)
+                dates.append(latest)
+                log(f"PSCNet 備援抽查 {market} {meta['代號']} 最近資料 {latest}")
+                try:
+                    require_current_holder_date(latest, expected_date)
+                except RuntimeError:
+                    continue
+                return
+    raise RuntimeError(f"PSCNet 備援的上市、上櫃樣本仍為舊期（最近 {max(dates)}），停止推播。")
+
+
+def download_tdcc_snapshot(expected_date=None):
+    response = requests.get(TDCC_CSV_URL, timeout=(8, 30))
+    response.raise_for_status()
+    frame = pd.read_csv(BytesIO(response.content), encoding="utf-8-sig", dtype=str)
+    columns = {"資料日期", "證券代號", "持股分級", "人數", "股數"}
+    if frame.empty or not columns.issubset(frame.columns):
+        raise RuntimeError("TDCC CSV 為空或缺少必要欄位")
+    raw_dates = frame["資料日期"].dropna().str.strip().unique()
+    if len(raw_dates) != 1 or frame["資料日期"].isna().any() or not re.fullmatch(r"[0-9]{8}", raw_dates[0]):
+        raise RuntimeError("TDCC CSV 缺少單一有效資料日期")
+    data_date = datetime.strptime(raw_dates[0], "%Y%m%d").date().isoformat()
+    require_current_holder_date(data_date, expected_date)
+    log(f"TDCC CSV 資料日期 {data_date}，共 {len(frame):,} 列")
+    return frame, data_date
+
+
+def build_tdcc_history(snapshot, data_date, stock_df):
+    frame = snapshot[["證券代號", "持股分級", "人數", "股數"]].rename(columns={"證券代號": "代號"}).copy()
+    frame["代號"] = frame["代號"].str.strip()
+    frame = frame[frame["代號"].isin(stock_df["代號"])]
+    for col in ("持股分級", "人數", "股數"):
+        frame[col] = pd.to_numeric(frame[col].str.replace(",", "", regex=False), errors="coerce")
+
+    levels = list(range(1, 16))
+    normal = frame[frame["持股分級"].isin(levels) & frame["股數"].ge(0) & frame["人數"].ge(0)]
+    duplicates = normal.loc[normal.duplicated(["代號", "持股分級"], keep=False), "代號"]
+    normal = normal[~normal["代號"].isin(duplicates)]
+    shares = normal.pivot(index="代號", columns="持股分級", values="股數").reindex(columns=levels).dropna()
+    totals = shares.sum(axis=1)
+    shares = shares[totals.gt(0)]
+    totals = totals.reindex(shares.index)
+    ratios = pd.DataFrame({"400張以上": (shares[[12, 13, 14, 15]].sum(axis=1) / totals * 100).map(lambda x: round(x, 2)),
+                           "1000張以上": (shares[15] / totals * 100).map(lambda x: round(x, 2))})
+    ratios["400張未滿"] = (100 - ratios["400張以上"]).round(2)
+    ratios["1000張未滿"] = (100 - ratios["1000張以上"]).round(2)
+    ratios["總股東人數"] = frame[frame["持股分級"].isin(range(1, 17))].groupby("代號")["人數"].sum()
+    ratios["資料日期"] = data_date
+    history = stock_df.merge(ratios, left_on="代號", right_index=True, how="inner")
+    for market in ("上市", "上櫃"):
+        expected = int(stock_df["市場"].eq(market).sum())
+        matched = int(history["市場"].eq(market).sum())
+        log(f"TDCC {market} {data_date} 完整分級 {matched}/{expected} 檔")
+        if not matched:
+            raise RuntimeError(f"TDCC 缺少 {market} 資料")
+    missing = len(stock_df) - len(history)
+    if missing > MAX_ALLOWED_REQUEST_ERRORS:
+        raise RuntimeError(f"TDCC {missing} 檔分級缺漏，超過上限 {MAX_ALLOWED_REQUEST_ERRORS}")
+    return history
+
+
 def check_pscnet_codes(codes):
     sh = connect_google_sheet()
     cache = load_api_cache_from_sheet(sh.worksheet(API_CACHE_SHEET_NAME))
@@ -1385,6 +1487,84 @@ def identify_date_columns(df):
         if not pd.isna(d):
             cols.append(c)
     return cols
+
+
+def read_saved_ratio_history(values):
+    if not values or len(values) < 2 or "代號" not in values[0]:
+        return pd.DataFrame()
+    headers = values[0]
+    frame = pd.DataFrame(values[1:]).reindex(columns=range(len(headers)))
+    frame.columns = headers
+    frame = frame.loc[:, ~frame.columns.duplicated()].copy()
+    frame["代號"] = frame["代號"].fillna("").map(lambda code: str(code).strip().lstrip("'"))
+    digits = frame["代號"].str.fullmatch(r"[0-9]{1,4}")
+    frame.loc[digits, "代號"] = frame.loc[digits, "代號"].str.zfill(4)
+    frame = frame[frame["代號"].ne("")].drop_duplicates("代號").set_index("代號")
+    result = frame.reindex(columns=["股名", "類別"]).replace("", pd.NA)
+    for column in identify_date_columns(frame):
+        normalized = date_sort_key(column).date().isoformat()
+        text = frame[column].astype("string").str.strip().str.rstrip("%").str.replace(",", "", regex=False)
+        metric = pd.to_numeric(text, errors="coerce")
+        result[normalized] = result[normalized].combine_first(metric) if normalized in result else metric
+    return result
+
+
+def merge_ratio_history(fresh, prior, threshold):
+    if fresh.empty:
+        return fresh
+    fresh = fresh.set_index("代號")
+    metrics = [f"最新{threshold}張未滿", "總股東人數"]
+    columns = sorted(identify_date_columns(fresh), reverse=True)
+    latest = columns[0]
+    if not prior.empty:
+        prior_dates = identify_date_columns(prior)
+        if prior_dates and max(prior_dates) > latest:
+            raise RuntimeError(f"Google Sheet 已有較新的 {max(prior_dates)} 期，收到 {latest}")
+        fresh = fresh.combine_first(prior)
+        columns = sorted(identify_date_columns(fresh), reverse=True)
+
+    fresh = fresh.reindex(columns=["股名", "類別", "與上週相比增減%", *metrics, *columns])
+    if len(columns) > 1:
+        fresh["與上週相比增減%"] = (
+            pd.to_numeric(fresh[columns[0]], errors="coerce") - pd.to_numeric(fresh[columns[1]], errors="coerce")
+        ).round(2)
+    return fresh.reset_index().sort_values("與上週相比增減%", ascending=False, na_position="last").reset_index(drop=True)
+
+
+def build_current_histories(history, stock_df, saved, source):
+    result = {400: {}, 1000: {}}
+    periods = set()
+    complete_by_market = {}
+    for (threshold, market), prior in saved.items():
+        fresh = build_ratio_history_from_long(history, market, threshold)
+        merged = merge_ratio_history(fresh, prior, threshold)
+        dates = tuple(identify_date_columns(merged)[:2])
+        if len(dates) != 2:
+            raise RuntimeError(f"{market} {threshold} 張榜缺少可比較的兩期資料")
+        current, previous = map(date.fromisoformat, dates)
+        if current.isocalendar()[:2] == previous.isocalendar()[:2] or not 1 <= (current - previous).days <= 17:
+            raise RuntimeError(f"{market} {threshold} 張榜的 {current} / {previous} 不是可比較的相鄰週期")
+        periods.add(dates)
+        universe = set(stock_df.loc[stock_df["市場"] == market, "代號"])
+        current_rows = merged[merged["代號"].isin(universe)]
+        complete_codes = set(current_rows.dropna(subset=list(dates))["代號"])
+        complete_by_market[market] = complete_by_market.get(market, universe) & complete_codes
+        result[threshold][market] = merged
+    if len(periods) != 1:
+        raise RuntimeError("上市、上櫃或 400／1000 張歷史的比較期別不同")
+    missing = 0
+    for market, complete in complete_by_market.items():
+        expected = int(stock_df["市場"].eq(market).sum())
+        log(f"{source} {market} 兩期、兩榜齊全 {len(complete)}/{expected} 檔")
+        if not complete:
+            raise RuntimeError(f"{market} 沒有可比較的股票")
+        missing += expected - len(complete)
+        for threshold in result:
+            table = result[threshold][market]
+            table.loc[~table["代號"].isin(complete), "與上週相比增減%"] = pd.NA
+    if missing > MAX_ALLOWED_REQUEST_ERRORS:
+        raise RuntimeError(f"{missing} 檔缺少兩期可比較資料，超過上限 {MAX_ALLOWED_REQUEST_ERRORS}")
+    return result, next(iter(periods))[0]
 
 
 def build_ratio_history_from_long(history_long_df, market, threshold=400):
@@ -1486,31 +1666,31 @@ def build_bottom_from_history(hist, market):
     return build_rank_from_history(hist, market, "減少")
 
 
-def get_latest_data_date_from_hist(hist_list):
-    dates = []
-    for hist in hist_list:
-        if hist is None or hist.empty:
-            continue
-        dates.extend(identify_date_columns(hist))
-    if not dates:
-        return "未知日期"
-    dates = sorted(set(dates), key=lambda x: date_sort_key(x), reverse=True)
-    return dates[0]
-
-
 def sheet_values_from_df(df):
     if df is None or df.empty:
         return [], []
-    df = df.copy()
+    df = df.astype(object)
     df = df.where(pd.notna(df), "")
     headers = list(df.columns)
     rows = df.astype(str).values.tolist()
     return headers, rows
 
 
-def write_ratio_history_sheet(ws, hist):
+def write_ratio_history_sheet(ws, hist, previous_values):
     headers, rows = sheet_values_from_df(hist)
-    overwrite_ws(ws, headers, rows)
+    if not headers:
+        return
+    ticker = headers.index("代號")
+    for row in rows:
+        row[ticker] = "'" + row[ticker]
+    values = [headers] + rows
+    height = max(len(values), len(previous_values))
+    width = max(len(headers), max(map(len, previous_values), default=0))
+    values = [row + [""] * (width - len(row)) for row in values]
+    values.extend([[""] * width for _ in range(height - len(values))])
+    if height > ws.row_count or width > ws.col_count:
+        ws.resize(rows=max(height, ws.row_count), cols=max(width, ws.col_count))
+    ws.update(values=values, range_name="A1", value_input_option="USER_ENTERED")
 
 
 # ================= 股價資訊 =================
@@ -1707,7 +1887,7 @@ def build_rank_rows_for_date(hist, market, date_idx, rank_type="增加", top_n=2
 
 def backfill_holder_history_from_ratio(ws, threshold_hist_map, weeks):
     """
-    用 PSCNet 比例歷史表回補最近幾週 Top20。
+    用比例歷史表回補最近幾週 Top20。
     400 / 1000 張、增加 / 減少四種榜單完全分開保存。
     """
     log(f"正在用 PSCNet 歷史資料回補最近 {weeks} 週 Top20 紀錄（400 / 1000 張、增 / 減）...")
@@ -2498,61 +2678,72 @@ def send_discord_image(listed_df, otc_df, display_date, title_text, image_filena
 
 # ================= 主流程 =================
 
-def push_rank_to_dc(dry_run=False):
+def push_rank_to_dc(dry_run=False, expected_date=None):
     start = time.time()
     log("=" * 100)
-    log("啟動：每週大股東籌碼強勢榜 Top20｜400 / 1000 張｜PSCNet / MoneyDJ 正式部署版")
+    log("啟動：每週大股東籌碼強勢榜 Top20｜400 / 1000 張｜TDCC 優先、PSCNet 備援")
     log("=" * 100)
-
-    sh = connect_google_sheet()
 
     if dry_run:
         log("乾跑模式：唯讀 Google Sheet，略過 Selenium 快取補寫與 Discord 推播。")
-        listed_ratio_ws = sh.worksheet(LISTED_RATIO_SHEET_NAME)
-        otc_ratio_ws = sh.worksheet(OTC_RATIO_SHEET_NAME)
-        api_ws = sh.worksheet(API_CACHE_SHEET_NAME)
-    else:
-        listed_ratio_ws = get_or_create_ws(sh, LISTED_RATIO_SHEET_NAME, [], rows=2500, cols=80)
-        otc_ratio_ws = get_or_create_ws(sh, OTC_RATIO_SHEET_NAME, [], rows=2500, cols=80)
-        api_ws = get_or_create_ws(sh, API_CACHE_SHEET_NAME, API_CACHE_HEADERS, rows=2500, cols=4)
 
-    # 先讀 API 快取，再抓股票清單。股票清單 fallback 仍沿用既有 400 張比例表即可。
-    cache = load_api_cache_from_sheet(api_ws)
-    stock_df = fetch_all_stock_list(listed_ratio_ws, otc_ratio_ws, cache)
+    snapshot = None
+    try:
+        snapshot, tdcc_date = download_tdcc_snapshot(expected_date)
+    except (requests.exceptions.RequestException, ValueError, RuntimeError) as error:
+        log(f"TDCC 暫不可用：{error}。使用 PSCNet 備援。")
 
-    if not dry_run:
-        cache, cache_errors = ensure_api_cache_threaded(stock_df, cache, api_ws)
-    history_long, pscnet_errors = fetch_pscnet_history_all(stock_df, cache)
-    validate_pscnet_rank_coverage(stock_df, history_long)
+    sh = connect_google_sheet()
+    ratio_titles = {(400, "上市"): LISTED_RATIO_SHEET_NAME, (400, "上櫃"): OTC_RATIO_SHEET_NAME,
+                    (1000, "上市"): LISTED_RATIO_1000_SHEET_NAME, (1000, "上櫃"): OTC_RATIO_1000_SHEET_NAME}
+    ratio_sheets = {key: open_optional_worksheet(sh, title) for key, title in ratio_titles.items()}
+    previous = {key: ws.get_all_values() if ws is not None else [] for key, ws in ratio_sheets.items()}
+    saved = {key: read_saved_ratio_history(values) for key, values in previous.items()}
+    api_ws = open_optional_worksheet(sh, API_CACHE_SHEET_NAME)
+    cache = load_api_cache_from_sheet(api_ws) if api_ws is not None else local_load_api_cache()
+    stock_df = fetch_all_stock_list(ratio_sheets[400, "上市"], ratio_sheets[400, "上櫃"], cache)
+
+    tdcc_history = hist_map = None
+    cache_errors = pscnet_errors = ()
+    source = "TDCC"
+    if snapshot is not None:
+        try:
+            tdcc_history = build_tdcc_history(snapshot, tdcc_date, stock_df)
+            hist_map, display_date = build_current_histories(tdcc_history, stock_df, saved, source)
+        except RuntimeError as error:
+            log(f"TDCC 暫無法成榜：{error}。使用 PSCNet 備援。")
+
+    if hist_map is None:
+        if tdcc_history is None:
+            check_pscnet_backup_freshness(stock_df, cache, expected_date)
+        if not dry_run:
+            if api_ws is None:
+                api_ws = get_or_create_ws(sh, API_CACHE_SHEET_NAME, API_CACHE_HEADERS, rows=2500, cols=4)
+            cache, cache_errors = ensure_api_cache_threaded(stock_df, cache, api_ws)
+        history_long, pscnet_errors = fetch_pscnet_history_all(stock_df, cache)
+        source = "PSCNet"
+        if tdcc_history is None:
+            validate_pscnet_rank_coverage(stock_df, history_long)
+            require_current_holder_date(history_long["資料日期"].max(), expected_date)
+        else:
+            source = "TDCC（PSCNet 補歷史）"
+            older = history_long[history_long["資料日期"].lt(tdcc_date)]
+            history_long = pd.concat([tdcc_history, older], ignore_index=True)
+        hist_map, display_date = build_current_histories(history_long, stock_df, saved, source)
+
+    require_current_holder_date(display_date, expected_date)
+    log(f"本期資料採用 {source}，資料日期 {display_date}")
     if dry_run:
-        log(f"乾跑完成：歷史資料 {len(history_long):,} 列，股票抓取錯誤 {len(pscnet_errors)} 檔。")
+        log(f"乾跑完成：{source} {display_date} 可成榜，PSCNet 抓取錯誤 {len(pscnet_errors)} 檔。")
         return
 
     history_ws = get_or_create_ws(sh, HOLDER_HISTORY_SHEET_NAME, HOLDER_HISTORY_HEADERS, rows=6000)
-    listed_ratio_1000_ws = get_or_create_ws(sh, LISTED_RATIO_1000_SHEET_NAME, [], rows=2500, cols=80)
-    otc_ratio_1000_ws = get_or_create_ws(sh, OTC_RATIO_1000_SHEET_NAME, [], rows=2500, cols=80)
-
-    hist_map = {
-        400: {
-            "上市": build_ratio_history_from_long(history_long, "上市", 400),
-            "上櫃": build_ratio_history_from_long(history_long, "上櫃", 400),
-        },
-        1000: {
-            "上市": build_ratio_history_from_long(history_long, "上市", 1000),
-            "上櫃": build_ratio_history_from_long(history_long, "上櫃", 1000),
-        },
-    }
-
-    display_date = get_latest_data_date_from_hist([
-        hist_map[400]["上市"], hist_map[400]["上櫃"],
-        hist_map[1000]["上市"], hist_map[1000]["上櫃"],
-    ])
 
     log("寫入上市 / 上櫃 400張、1000張比例歷史到 Google Sheet...")
-    write_ratio_history_sheet(listed_ratio_ws, hist_map[400]["上市"])
-    write_ratio_history_sheet(otc_ratio_ws, hist_map[400]["上櫃"])
-    write_ratio_history_sheet(listed_ratio_1000_ws, hist_map[1000]["上市"])
-    write_ratio_history_sheet(otc_ratio_1000_ws, hist_map[1000]["上櫃"])
+    for (threshold, market), ws in ratio_sheets.items():
+        if ws is None:
+            ws = sh.add_worksheet(title=ratio_titles[threshold, market], rows=2500, cols=80)
+        write_ratio_history_sheet(ws, hist_map[threshold][market], previous[threshold, market])
 
     boards = {}
     for threshold in (400, 1000):
@@ -2569,7 +2760,7 @@ def push_rank_to_dc(dry_run=False):
         boards[(threshold, "減少", "上市")] = listed_dec
         boards[(threshold, "減少", "上櫃")] = otc_dec
 
-    # 每次都用現有 60 週 PSCNet 資料補最近幾週，append_history_rows 會自動去重。
+    # 用合併後的比例歷史補最近幾週，append_history_rows 會自動去重。
     # 這能讓舊版只有 400 張 / 增加榜歷史的 Sheet 自動補上 1000 張與減少榜，
     # 之後才有足夠資料判斷「買→賣 / 賣→買」。
     backfill_holder_history_from_ratio(history_ws, hist_map, HISTORY_INITIAL_WEEKS)
@@ -2633,7 +2824,8 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--pscnet-check", nargs="+", metavar="CODE", help="少量代號探測，唯讀現有 API 快取")
     modes.add_argument("--dry-run", action="store_true", help="抓取全市場並驗證資料，唯讀 Google Sheet")
+    parser.add_argument("--expected-date", type=date.fromisoformat, help="指定資料基準日 YYYY-MM-DD")
     args = parser.parse_args()
     if args.pscnet_check:
         raise SystemExit(check_pscnet_codes(args.pscnet_check))
-    push_rank_to_dc(dry_run=args.dry_run)
+    push_rank_to_dc(dry_run=args.dry_run, expected_date=args.expected_date.isoformat() if args.expected_date else None)
