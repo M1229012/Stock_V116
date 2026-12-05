@@ -6,7 +6,7 @@
 部署重點：
 1. 由 TDCC 官方 HTTPS 入口讀取最新一期全市場資料，並接續 Google Sheet 已保存的比例歷史。
 2. TDCC 暫不可用或缺可比較歷史時，使用 PSCNet / MoneyDJ Stock-Chip0007 備援。
-   PSCNet 仍由原有 API 網址快取抓資料，股價由 yfinance 提供。
+   PSCNet 使用原有 API 網址快取，抓取進度分批保存到 Google Sheet。股價由 yfinance 提供。
 3. Google Sheet 使用原本程式設定：
    - SHEET_NAME 預設：台股注意股資料庫_V33
    - HOLDER_HISTORY_SHEET_NAME 預設：每週大戶排行紀錄
@@ -39,6 +39,7 @@ import json
 import time
 import base64
 import unicodedata
+import zlib
 from collections import Counter
 from contextlib import ExitStack
 from io import StringIO, BytesIO
@@ -103,6 +104,12 @@ PSCNET_MAX_ATTEMPTS = 3
 PSCNET_MAX_COOLDOWN_SEC = 900
 PSCNET_THROTTLE_EVENT_LIMIT = 3
 PSCNET_CONSECUTIVE_UPSTREAM_LIMIT = 8
+PSCNET_PROGRESS_SHEET_NAME = os.getenv("PSCNET_PROGRESS_SHEET_NAME", "PSCNet_持股下載進度")
+PSCNET_PROGRESS_BATCH = 25
+PSCNET_PROGRESS_ROWS = 10001
+PSCNET_PROGRESS_COLUMNS = ("上市資料期別", "上市快照", "上櫃資料期別", "上櫃快照")
+PSCNET_PROGRESS_FIELDS = ("資料日期", "400張以上", "1000張以上", "總股東人數")
+PSCNET_TDCC_RECHECK_SEC = 600
 TDCC_ENDPOINTS = (
     ("OpenAPI", "https://openapi.tdcc.com.tw/v1/opendata/1-5"),
     ("開放資料 CSV", "https://opendata.tdcc.com.tw/getOD.ashx?id=1-5"),
@@ -1259,15 +1266,138 @@ def make_pscnet_pacer():
     return PSCNetPacer(PSCNET_REQUEST_INTERVAL_SEC)
 
 
-def fetch_pscnet_history_all(stock_df, cache):
+def pscnet_progress_slot(meta):
+    # 股票清單只接受四碼數字。以代號直接定位，平行的 runner 也不必競爭新增列。
+    return int(meta["代號"]) + 2, 0 if meta["suffix"] == "TW" else 2
+
+
+class PSCNetProgress:
+    def __init__(self, ws, stock_df, expected_date, tdcc_date, read_only):
+        self.ws = ws
+        self.read_only = read_only
+        self.now = datetime.now(TAIPEI_TZ)
+        self.expected_date = expected_date
+        self.tdcc_date = tdcc_date
+        target = date.fromisoformat(tdcc_date or expected_date) if tdcc_date or expected_date else holder_target_week(self.now)
+        self.key = "v1/" + (target - timedelta(days=target.weekday())).isoformat()
+        self.rows_by_slot = {}
+        self.pending = []
+        if ws is None:
+            return
+        values = ws.get("A1:D")
+        if not values or (not any(values[0]) and len(values) == 1):
+            return
+        if list(values[0]) != list(PSCNET_PROGRESS_COLUMNS):
+            raise RuntimeError(f"{PSCNET_PROGRESS_SHEET_NAME} 欄位不符，無法安全接續")
+        for meta in stock_df.to_dict("records"):
+            row, col = pscnet_progress_slot(meta)
+            if row > len(values) or len(values[row - 1]) <= col + 1 or values[row - 1][col] != self.key:
+                continue
+            try:
+                compact = json.loads(zlib.decompress(base64.b64decode(values[row - 1][col + 1], validate=True)))
+                rows = self.restore_rows(meta, compact)
+                if self.is_usable(rows):
+                    self.rows_by_slot[row, col] = rows
+            except (TypeError, ValueError, zlib.error):
+                log(f"PSCNet 進度資料無法還原：{meta['代號']} {meta['suffix']}，將重新抓取")
+
+    def is_usable(self, rows):
+        if len(rows) < 2:
+            return False
+        dates = {row["資料日期"] for row in rows}
+        if self.tdcc_date:
+            maximum = date.fromisoformat(self.tdcc_date)
+            return any(0 < (maximum - date.fromisoformat(day)).days <= 17 for day in dates)
+        try:
+            require_current_holder_date(max(dates), self.expected_date, self.now)
+        except RuntimeError:
+            return False
+        return len(dates) >= 2
+
+    def restore_rows(self, meta, compact):
+        if not isinstance(compact, list) or len(compact) > 100:
+            raise ValueError("PSCNet 進度格式無效")
+        rows = []
+        for entry in compact:
+            if not isinstance(entry, list) or len(entry) != len(PSCNET_PROGRESS_FIELDS):
+                raise ValueError("PSCNet 進度週資料無效")
+            day, over_400, over_1000, holders = entry
+            date.fromisoformat(day)
+            if not 0 <= over_1000 <= over_400 <= 100 or not isinstance(holders, int) or holders < 0:
+                raise ValueError("PSCNet 進度比例無效")
+            rows.append({**meta, **dict(zip(PSCNET_PROGRESS_FIELDS, entry)),
+                         "400張未滿": round(100 - over_400, 2), "1000張未滿": round(100 - over_1000, 2)})
+        return rows
+
+    def record(self, meta, rows):
+        if self.read_only or self.ws is None or not self.is_usable(rows):
+            return
+        row, col = pscnet_progress_slot(meta)
+        compact = [[entry[name] for name in PSCNET_PROGRESS_FIELDS] for entry in rows]
+        payload = base64.b64encode(zlib.compress(json.dumps(compact, separators=(",", ":")).encode())).decode("ascii")
+        start, end = "AB" if col == 0 else "CD"
+        self.pending.append({"range": f"{start}{row}:{end}{row}", "values": [[self.key, payload]]})
+        if len(self.pending) >= PSCNET_PROGRESS_BATCH:
+            self.flush()
+
+    def flush(self):
+        if not self.pending:
+            return
+        batch = self.pending
+        self.pending = []
+        # 寫入相同股票格可重試，避免短暫 Google API 問題讓整輪進度消失或重複。
+        for attempt in range(3):
+            try:
+                self.ws.batch_update(batch, value_input_option="RAW")
+            except Exception as error:
+                if attempt == 2:
+                    raise RuntimeError(f"PSCNet 續跑進度寫入失敗，停止本輪：{error}") from error
+                time.sleep(2 ** attempt)
+            else:
+                log(f"PSCNet 已保存 {len(batch)} 檔下載進度")
+                return
+
+
+def open_pscnet_progress(sh, stock_df, expected_date, tdcc_date, dry_run):
+    ws = open_optional_worksheet(sh, PSCNET_PROGRESS_SHEET_NAME)
+    if not dry_run:
+        if ws is None:
+            try:
+                ws = sh.add_worksheet(title=PSCNET_PROGRESS_SHEET_NAME, rows=PSCNET_PROGRESS_ROWS, cols=4)
+            except gspread.exceptions.APIError:
+                ws = open_optional_worksheet(sh, PSCNET_PROGRESS_SHEET_NAME)
+                if ws is None:
+                    raise
+        headings = ws.get("A1:D1")
+        has_headings = bool(headings and any(headings[0]))
+        if has_headings and list(headings[0]) != list(PSCNET_PROGRESS_COLUMNS):
+            raise RuntimeError(f"{PSCNET_PROGRESS_SHEET_NAME} 欄位不符，無法安全接續")
+        if ws.row_count < PSCNET_PROGRESS_ROWS or ws.col_count < 4:
+            ws.resize(rows=max(ws.row_count, PSCNET_PROGRESS_ROWS), cols=max(ws.col_count, 4))
+        if not has_headings:
+            ws.update(values=[list(PSCNET_PROGRESS_COLUMNS)], range_name="A1:D1", value_input_option="RAW")
+    return PSCNetProgress(ws, stock_df, expected_date, tdcc_date, dry_run)
+
+
+class TDCCSnapshotReady(Exception):
+    def __init__(self, histories, data_date):
+        super().__init__(data_date)
+        self.histories = histories
+        self.data_date = data_date
+
+
+def fetch_pscnet_history_all(stock_df, cache, progress=None, recheck_tdcc=None):
     markets = [group.to_dict("records") for _, group in stock_df.groupby("市場", sort=False)]
     metas = (meta for group in zip_longest(*markets) for meta in group if meta is not None)
     pacer = make_pscnet_pacer()
     worker = local()
-    out_rows = []
+    resumed = progress.rows_by_slot if progress is not None else {}
+    if resumed:
+        metas = (meta for meta in metas if pscnet_progress_slot(meta) not in resumed)
+    out_rows = [row for rows in resumed.values() for row in rows]
     errors = []
     failure_counts = Counter()
-    success_counts = Counter()
+    success_counts = Counter(rows[0]["市場"] for rows in resumed.values())
 
     def one(meta):
         if not hasattr(worker, "session"):
@@ -1277,8 +1407,11 @@ def fetch_pscnet_history_all(stock_df, cache):
 
     total = len(stock_df)
     workers = max(1, MAX_WORKERS)
-    done = consecutive_upstream = 0
-    log(f"PSCNet 抓取歷史：{total} 檔，worker={workers}，全體間隔 {pacer.interval:g} 秒")
+    done = len(resumed)
+    consecutive_upstream = 0
+    next_tdcc_check = time.monotonic() + PSCNET_TDCC_RECHECK_SEC
+    log(f"PSCNet 抓取歷史：{total} 檔，已接續 {done} 檔，剩餘 {total - done} 檔，"
+        f"worker={workers}，全體間隔 {pacer.interval:g} 秒")
 
     with ExitStack() as sessions, ThreadPoolExecutor(max_workers=workers) as executor:
         session_lock = Lock()
@@ -1291,9 +1424,12 @@ def fetch_pscnet_history_all(stock_df, cache):
                     market = meta["市場"]
                     done += 1
                     try:
-                        out_rows.extend(future.result())
+                        rows = future.result()
+                        out_rows.extend(rows)
                         success_counts[market] += 1
                         consecutive_upstream = 0
+                        if progress is not None:
+                            progress.record(meta, rows)
                     except PSCNetError as error:
                         consecutive_upstream = consecutive_upstream + 1 if error.upstream else 0
                         failure_counts[market, error.kind] += 1
@@ -1307,6 +1443,9 @@ def fetch_pscnet_history_all(stock_df, cache):
                         pacer.stop(f"已確認 {len(errors)} 檔失敗，超過上限 {MAX_ALLOWED_REQUEST_ERRORS}")
                     if consecutive_upstream >= PSCNET_CONSECUTIVE_UPSTREAM_LIMIT:
                         pacer.stop(f"連續 {consecutive_upstream} 檔上游請求失敗")
+                    if recheck_tdcc is not None and not pacer.stop_reason and time.monotonic() >= next_tdcc_check:
+                        recheck_tdcc()
+                        next_tdcc_check = time.monotonic() + PSCNET_TDCC_RECHECK_SEC
                     if not pacer.stop_reason and (next_meta := next(metas, None)) is not None:
                         pending[executor.submit(one, next_meta)] = next_meta
         finally:
@@ -1314,6 +1453,8 @@ def fetch_pscnet_history_all(stock_df, cache):
             pacer.stop("本輪抓取結束")
             for future in pending:
                 future.cancel()
+            if progress is not None:
+                progress.flush()
 
     for market, count in stock_df["市場"].value_counts(sort=False).items():
         detail = "、".join(f"{kind} {n}" for (m, kind), n in failure_counts.most_common() if m == market)
@@ -1349,6 +1490,14 @@ def validate_pscnet_rank_coverage(stock_df, history):
         raise RuntimeError(f"PSCNet 有 {missing} 檔缺少最近兩期資料，超過上限 {MAX_ALLOWED_REQUEST_ERRORS}，停止推播。")
 
 
+def holder_target_week(now):
+    today = now.date()
+    monday = today - timedelta(days=today.weekday())
+    if today.weekday() < 4 or (today.weekday() == 4 and now.time() < day_time(13, 30)):
+        monday -= timedelta(days=7)
+    return monday
+
+
 def require_current_holder_date(data_date, expected_date=None, now=None):
     now = now or datetime.now(TAIPEI_TZ)
     actual = date.fromisoformat(data_date)
@@ -1360,9 +1509,7 @@ def require_current_holder_date(data_date, expected_date=None, now=None):
             raise RuntimeError(f"資料日期 {actual} 與指定期別 {expected_date} 不符")
         return
 
-    monday = today - timedelta(days=today.weekday())
-    if today.weekday() < 4 or (today.weekday() == 4 and now.time() < day_time(13, 30)):
-        monday -= timedelta(days=7)
+    monday = holder_target_week(now)
     if actual < monday:
         raise RuntimeError(f"資料仍停在 {actual}，需 {monday} 起的統計期別")
 
@@ -1401,7 +1548,9 @@ def check_pscnet_backup_freshness(stock_df, cache, expected_date):
 def fetch_tdcc_response(url):
     # requests 預設會跟著 HTTPS → HTTP 的轉址走。集保入口返回首頁時改試下一個端點。
     for _ in range(3):
-        response = requests.get(url, headers={"Accept": "application/json, text/csv, */*"},
+        response = requests.get(url, headers={"Accept": "text/csv, application/json, */*",
+                                              "User-Agent": USER_AGENT, "Referer": "https://data.gov.tw/dataset/11452",
+                                              "Cache-Control": "no-cache", "Pragma": "no-cache"},
                                 timeout=(5, 25), allow_redirects=False)
         if response.status_code not in {301, 302, 303, 307, 308}:
             response.raise_for_status()
@@ -1466,6 +1615,31 @@ def parse_tdcc_snapshot(content):
     short = codes.str.fullmatch(r"[0-9]{1,3}", na=False)
     frame["證券代號"] = codes.mask(short, codes.str.zfill(4))
     return frame, data_date, file_type
+
+
+def read_tdcc_snapshot_file(path, expected_date=None):
+    path = Path(path)
+    try:
+        frame, data_date, file_type = parse_tdcc_snapshot(path.read_bytes())
+        if file_type != "CSV":
+            raise RuntimeError("指定的檔案須為集保 CSV")
+        require_current_holder_date(data_date, expected_date)
+    except (OSError, ValueError, RuntimeError) as error:
+        raise RuntimeError(f"TDCC 檔案 {path.name} 無法使用：{error}") from error
+    log(f"TDCC 本地 CSV {path.name}，資料日期 {data_date}，共 {len(frame):,} 列")
+    return frame, data_date
+
+
+def find_bundled_tdcc_snapshot(directory, expected_date=None):
+    # 帶日期的原始集保檔可和程式一起部署。舊檔會自動跳過並改查官方網路來源。
+    for path in sorted(directory.glob("tdcc-????-??-??.csv"), reverse=True):
+        file_date = path.stem.removeprefix("tdcc-")
+        try:
+            require_current_holder_date(file_date, expected_date)
+            return read_tdcc_snapshot_file(path, file_date)
+        except (ValueError, RuntimeError) as error:
+            log(f"TDCC 略過 {path.name}：{error}")
+    return None
 
 
 def download_tdcc_snapshot(expected_date=None, stock_df=None):
@@ -2756,7 +2930,7 @@ def send_discord_image(listed_df, otc_df, display_date, title_text, image_filena
 
 # ================= 主流程 =================
 
-def push_rank_to_dc(dry_run=False, expected_date=None):
+def push_rank_to_dc(dry_run=False, expected_date=None, tdcc_file=None):
     start = time.time()
     log("=" * 100)
     log("啟動：每週大股東籌碼強勢榜 Top20｜400 / 1000 張｜TDCC 優先、PSCNet 備援")
@@ -2765,46 +2939,90 @@ def push_rank_to_dc(dry_run=False, expected_date=None):
     if dry_run:
         log("乾跑模式：唯讀 Google Sheet，略過 Selenium 快取補寫與 Discord 推播。")
 
+    if tdcc_file is not None:
+        local_snapshot, tdcc_date = read_tdcc_snapshot_file(tdcc_file, expected_date)
+        bundled = None
+    else:
+        bundled = find_bundled_tdcc_snapshot(Path(__file__).resolve().parent, expected_date)
+
     sh = connect_google_sheet()
     ratio_titles = {(400, "上市"): LISTED_RATIO_SHEET_NAME, (400, "上櫃"): OTC_RATIO_SHEET_NAME,
                     (1000, "上市"): LISTED_RATIO_1000_SHEET_NAME, (1000, "上櫃"): OTC_RATIO_1000_SHEET_NAME}
     ratio_sheets = {key: open_optional_worksheet(sh, title) for key, title in ratio_titles.items()}
     previous = {key: ws.get_all_values() if ws is not None else [] for key, ws in ratio_sheets.items()}
     saved = {key: read_saved_ratio_history(values) for key, values in previous.items()}
-    api_ws = open_optional_worksheet(sh, API_CACHE_SHEET_NAME)
-    cache = load_api_cache_from_sheet(api_ws) if api_ws is not None else local_load_api_cache()
+    api_ws = None
+    cache = {}
+    if tdcc_file is None:
+        api_ws = open_optional_worksheet(sh, API_CACHE_SHEET_NAME)
+        cache = load_api_cache_from_sheet(api_ws) if api_ws is not None else local_load_api_cache()
     stock_df = fetch_all_stock_list(ratio_sheets[400, "上市"], ratio_sheets[400, "上櫃"], cache)
 
     tdcc_history = hist_map = None
     cache_errors = pscnet_errors = ()
     source = "TDCC"
-    try:
-        tdcc_history, tdcc_date = download_tdcc_snapshot(expected_date, stock_df)
-    except RuntimeError:
-        log("TDCC 的 HTTPS 入口均未取得本期完整資料，使用 PSCNet 備援。")
+    if tdcc_file is not None:
+        source = "TDCC 本地 CSV"
+        tdcc_history = build_tdcc_history(local_snapshot, tdcc_date, stock_df)
+        hist_map, display_date = build_current_histories(tdcc_history, stock_df, saved, source)
     else:
         try:
-            hist_map, display_date = build_current_histories(tdcc_history, stock_df, saved, source)
-        except RuntimeError as error:
-            log(f"TDCC 歷史暫無法成榜：{error}。使用 PSCNet 補歷史。")
+            if bundled is not None:
+                try:
+                    snapshot, tdcc_date = bundled
+                    tdcc_history = build_tdcc_history(snapshot, tdcc_date, stock_df)
+                    source = "TDCC 隨附官方 CSV"
+                except RuntimeError as error:
+                    log(f"TDCC 隨附官方 CSV 資料不足：{error}")
+            if tdcc_history is None:
+                tdcc_history, tdcc_date = download_tdcc_snapshot(expected_date, stock_df)
+        except RuntimeError:
+            log("TDCC 的 HTTPS 入口均未取得本期完整資料，使用 PSCNet 備援。")
+        else:
+            try:
+                hist_map, display_date = build_current_histories(tdcc_history, stock_df, saved, source)
+            except RuntimeError as error:
+                log(f"TDCC 歷史暫無法成榜：{error}。使用 PSCNet 補歷史。")
 
     if hist_map is None:
-        if tdcc_history is None:
+        history_for = tdcc_date if tdcc_history is not None else None
+        progress = open_pscnet_progress(sh, stock_df, expected_date, history_for, dry_run)
+        if history_for is None and not progress.rows_by_slot:
             check_pscnet_backup_freshness(stock_df, cache, expected_date)
-        if not dry_run:
+        if not dry_run and len(progress.rows_by_slot) < len(stock_df):
             if api_ws is None:
                 api_ws = get_or_create_ws(sh, API_CACHE_SHEET_NAME, API_CACHE_HEADERS, rows=2500, cols=4)
-            cache, cache_errors = ensure_api_cache_threaded(stock_df, cache, api_ws)
-        history_long, pscnet_errors = fetch_pscnet_history_all(stock_df, cache)
-        source = "PSCNet"
-        if tdcc_history is None:
-            validate_pscnet_rank_coverage(stock_df, history_long)
-            require_current_holder_date(history_long["資料日期"].max(), expected_date)
+            to_fetch = [pscnet_progress_slot(meta) not in progress.rows_by_slot for meta in stock_df.to_dict("records")]
+            cache, cache_errors = ensure_api_cache_threaded(stock_df.loc[to_fetch], cache, api_ws)
+
+        def recheck_tdcc():
+            log("PSCNet 備援期間重新檢查集保官方資料")
+            try:
+                new_tdcc, _ = download_tdcc_snapshot(expected_date, stock_df)
+                new_histories, new_date = build_current_histories(new_tdcc, stock_df, saved, "TDCC")
+            except RuntimeError as error:
+                log(f"TDCC 尚未可成榜，接著抓 PSCNet：{error}")
+                return
+            log(f"TDCC 已取得 {new_date}，切回官方來源")
+            raise TDCCSnapshotReady(new_histories, new_date)
+
+        try:
+            history_long, pscnet_errors = fetch_pscnet_history_all(
+                stock_df, cache, progress=progress, recheck_tdcc=recheck_tdcc if history_for is None else None
+            )
+        except TDCCSnapshotReady as ready:
+            hist_map, display_date = ready.histories, ready.data_date
+            source = "TDCC"
         else:
-            source = "TDCC（PSCNet 補歷史）"
-            older = history_long[history_long["資料日期"].lt(tdcc_date)]
-            history_long = pd.concat([tdcc_history, older], ignore_index=True)
-        hist_map, display_date = build_current_histories(history_long, stock_df, saved, source)
+            if history_for is None:
+                source = "PSCNet"
+                validate_pscnet_rank_coverage(stock_df, history_long)
+                require_current_holder_date(history_long["資料日期"].max(), expected_date)
+            else:
+                source = "TDCC（PSCNet 補歷史）"
+                older = history_long[history_long["資料日期"].lt(history_for)]
+                history_long = pd.concat([tdcc_history, older], ignore_index=True)
+            hist_map, display_date = build_current_histories(history_long, stock_df, saved, source)
 
     require_current_holder_date(display_date, expected_date)
     log(f"本期資料採用 {source}，資料日期 {display_date}")
@@ -2901,14 +3119,23 @@ if __name__ == "__main__":
     modes.add_argument("--tdcc-check", action="store_true", help="檢查集保 HTTPS 入口與資料日期")
     modes.add_argument("--dry-run", action="store_true", help="抓取全市場並驗證資料，唯讀 Google Sheet")
     parser.add_argument("--expected-date", type=date.fromisoformat, help="指定資料基準日 YYYY-MM-DD")
+    parser.add_argument("--tdcc-file", type=Path, default=os.getenv("TDCC_SNAPSHOT_FILE") or None,
+                        help="使用已下載的集保 CSV（不從網路抓持股資料）")
     args = parser.parse_args()
     expected = args.expected_date.isoformat() if args.expected_date else None
     if args.pscnet_check:
         raise SystemExit(check_pscnet_codes(args.pscnet_check))
     if args.tdcc_check:
         try:
-            download_tdcc_snapshot(expected)
-        except RuntimeError:
+            if args.tdcc_file is None:
+                bundled = find_bundled_tdcc_snapshot(Path(__file__).resolve().parent, expected)
+                if bundled is None:
+                    download_tdcc_snapshot(expected)
+            else:
+                read_tdcc_snapshot_file(args.tdcc_file, expected)
+        except RuntimeError as error:
+            if args.tdcc_file is not None:
+                log(str(error))
             raise SystemExit(1)
     else:
-        push_rank_to_dc(dry_run=args.dry_run, expected_date=expected)
+        push_rank_to_dc(dry_run=args.dry_run, expected_date=expected, tdcc_file=args.tdcc_file)
