@@ -5,6 +5,7 @@
 
 部署重點：
 1. 讀取 TDCC 最新一期全市場 CSV，並接續 Google Sheet 已保存的比例歷史。
+1. 由 TDCC 官方 HTTPS 入口讀取最新一期全市場資料，並接續 Google Sheet 已保存的比例歷史。
 2. TDCC 暫不可用或缺可比較歷史時，使用 PSCNet / MoneyDJ Stock-Chip0007 備援。
    PSCNet 仍由原有 API 網址快取抓資料，股價由 yfinance 提供。
 3. Google Sheet 使用原本程式設定：
@@ -48,6 +49,7 @@ from datetime import date, datetime, time as day_time, timedelta, timezone
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from email.utils import parsedate_to_datetime
 from threading import Condition, Lock, local
+from urllib.parse import urljoin, urlsplit
 
 import requests
 import pandas as pd
@@ -103,6 +105,13 @@ PSCNET_MAX_COOLDOWN_SEC = 900
 PSCNET_THROTTLE_EVENT_LIMIT = 3
 PSCNET_CONSECUTIVE_UPSTREAM_LIMIT = 8
 TDCC_CSV_URL = "https://opendata.tdcc.com.tw/getOD.ashx?id=1-5"
+TDCC_ENDPOINTS = (
+    ("OpenAPI", "https://openapi.tdcc.com.tw/v1/opendata/1-5"),
+    ("開放資料 CSV", "https://opendata.tdcc.com.tw/getOD.ashx?id=1-5"),
+    ("集保服務網 CSV", "https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5"),
+)
+TDCC_HOSTS = {urlsplit(url).hostname for _, url in TDCC_ENDPOINTS}
+TDCC_REQUIRED_COLUMNS = ("資料日期", "證券代號", "持股分級", "人數", "股數")
 TAIPEI_TZ = timezone(timedelta(hours=8))
 PRICE_WORKERS = int(os.getenv("PRICE_WORKERS", "18"))
 # Selenium 在 GitHub runner 上太多執行緒容易只有部分 worker 成功。
@@ -1399,12 +1408,95 @@ def download_tdcc_snapshot(expected_date=None):
     if frame.empty or not columns.issubset(frame.columns):
         raise RuntimeError("TDCC CSV 為空或缺少必要欄位")
     raw_dates = frame["資料日期"].dropna().str.strip().unique()
+def fetch_tdcc_response(url):
+    # requests 預設會跟著 HTTPS → HTTP 的轉址走。集保入口返回首頁時改試下一個端點。
+    for _ in range(3):
+        response = requests.get(url, headers={"Accept": "application/json, text/csv, */*"},
+                                timeout=(5, 25), allow_redirects=False)
+        if response.status_code not in {301, 302, 303, 307, 308}:
+            response.raise_for_status()
+            return response
+        location = response.headers.get("Location")
+        target = urlsplit(urljoin(url, location)) if location else urlsplit("")
+        if (target.scheme != "https" or target.hostname not in TDCC_HOSTS
+                or target.port not in {None, 443} or target.username or target.path in {"", "/"}):
+            endpoint = target.hostname or "未知目的地"
+            scheme = target.scheme.upper() or "未知協定"
+            raise RuntimeError(f"HTTP {response.status_code} 轉址至 {scheme} {endpoint}{target.path or '/'}，略過該入口")
+        url = target.geturl()
+    raise RuntimeError("集保 HTTPS 轉址次數超過上限")
+
+
+def parse_tdcc_snapshot(content):
+    raw = content.removeprefix(b"\xef\xbb\xbf").lstrip()
+    if raw.startswith((b"[", b"{")):
+        payload = json.loads(raw)
+        fields = None
+        if isinstance(payload, dict):
+            fields = payload.get("fields")
+            payload = next((payload[key] for key in ("data", "Data", "records", "Records", "result", "Result")
+                            if isinstance(payload.get(key), list)), None)
+        if not isinstance(payload, list) or not payload:
+            raise RuntimeError("API 沒有可讀取的集保資料列")
+        if isinstance(fields, list) and isinstance(payload[0], list):
+            frame = pd.DataFrame(payload, columns=fields)
+        else:
+            frame = pd.DataFrame(payload)
+        file_type = "JSON"
+    else:
+        if raw.startswith(b"<"):
+            raise RuntimeError("回應為網頁，沒有集保 CSV")
+        try:
+            frame = pd.read_csv(BytesIO(content), encoding="utf-8-sig", dtype=str)
+        except UnicodeDecodeError:
+            frame = pd.read_csv(BytesIO(content), encoding="cp950", dtype=str)
+        file_type = "CSV"
+
+    aliases = {"資料日期": ("日期", "Date", "DataDate", "資料年月日"),
+               "證券代號": ("股票代號", "證券代碼", "SecuritiesCode", "SecurityCode", "StockCode", "Symbol"),
+               "持股分級": ("分級", "HoldingLevel", "ShareholdingLevel", "Level"),
+               "人數": ("股東人數", "股東戶數", "People", "Holders"),
+               "股數": ("持有股數", "Shares", "ShareCount")}
+    frame.columns = [str(col).strip().lstrip("\ufeff") for col in frame.columns]
+    renamed = {}
+    for column, alternatives in aliases.items():
+        if column not in frame:
+            match = next((key for key in alternatives if key in frame), None)
+            if match:
+                renamed[match] = column
+    frame = frame.rename(columns=renamed)
+    if frame.empty or not set(TDCC_REQUIRED_COLUMNS).issubset(frame.columns):
+        raise RuntimeError(f"{file_type} 為空或缺少必要欄位，收到：{', '.join(frame.columns[:10])}")
+    frame = frame[list(TDCC_REQUIRED_COLUMNS)].astype("string")
+    raw_dates = frame["資料日期"].dropna().str.strip().str.replace(r"[-/]", "", regex=True).unique()
     if len(raw_dates) != 1 or frame["資料日期"].isna().any() or not re.fullmatch(r"[0-9]{8}", raw_dates[0]):
         raise RuntimeError("TDCC CSV 缺少單一有效資料日期")
+        raise RuntimeError(f"{file_type} 缺少單一有效資料日期")
     data_date = datetime.strptime(raw_dates[0], "%Y%m%d").date().isoformat()
     require_current_holder_date(data_date, expected_date)
     log(f"TDCC CSV 資料日期 {data_date}，共 {len(frame):,} 列")
     return frame, data_date
+    codes = frame["證券代號"].str.strip()
+    short = codes.str.fullmatch(r"[0-9]{1,3}", na=False)
+    frame["證券代號"] = codes.mask(short, codes.str.zfill(4))
+    return frame, data_date, file_type
+
+
+def download_tdcc_snapshot(expected_date=None, stock_df=None):
+    failures = []
+    for label, url in TDCC_ENDPOINTS:
+        log(f"TDCC 嘗試 {label}")
+        try:
+            response = fetch_tdcc_response(url)
+            frame, data_date, file_type = parse_tdcc_snapshot(response.content)
+            require_current_holder_date(data_date, expected_date)
+            log(f"TDCC {label} 收到 {file_type}，資料日期 {data_date}，共 {len(frame):,} 列")
+            return (frame if stock_df is None else build_tdcc_history(frame, data_date, stock_df)), data_date
+        except (requests.exceptions.RequestException, ValueError, RuntimeError) as error:
+            reason = f"{label}：{error}"
+            failures.append(reason)
+            log(f"TDCC {reason}")
+    raise RuntimeError("；".join(failures))
 
 
 def build_tdcc_history(snapshot, data_date, stock_df):
@@ -2707,11 +2799,17 @@ def push_rank_to_dc(dry_run=False, expected_date=None):
     cache_errors = pscnet_errors = ()
     source = "TDCC"
     if snapshot is not None:
+    try:
+        tdcc_history, tdcc_date = download_tdcc_snapshot(expected_date, stock_df)
+    except RuntimeError:
+        log("TDCC 的 HTTPS 入口均未取得本期完整資料，使用 PSCNet 備援。")
+    else:
         try:
             tdcc_history = build_tdcc_history(snapshot, tdcc_date, stock_df)
             hist_map, display_date = build_current_histories(tdcc_history, stock_df, saved, source)
         except RuntimeError as error:
             log(f"TDCC 暫無法成榜：{error}。使用 PSCNet 備援。")
+            log(f"TDCC 歷史暫無法成榜：{error}。使用 PSCNet 補歷史。")
 
     if hist_map is None:
         if tdcc_history is None:
@@ -2823,9 +2921,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="每週大股東籌碼排行")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--pscnet-check", nargs="+", metavar="CODE", help="少量代號探測，唯讀現有 API 快取")
+    modes.add_argument("--tdcc-check", action="store_true", help="檢查集保 HTTPS 入口與資料日期")
     modes.add_argument("--dry-run", action="store_true", help="抓取全市場並驗證資料，唯讀 Google Sheet")
     parser.add_argument("--expected-date", type=date.fromisoformat, help="指定資料基準日 YYYY-MM-DD")
     args = parser.parse_args()
+    expected = args.expected_date.isoformat() if args.expected_date else None
     if args.pscnet_check:
         raise SystemExit(check_pscnet_codes(args.pscnet_check))
     push_rank_to_dc(dry_run=args.dry_run, expected_date=args.expected_date.isoformat() if args.expected_date else None)
+    if args.tdcc_check:
+        try:
+            download_tdcc_snapshot(expected)
+        except RuntimeError:
+            raise SystemExit(1)
+    else:
+        push_rank_to_dc(dry_run=args.dry_run, expected_date=expected)
