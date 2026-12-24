@@ -73,6 +73,7 @@ import tempfile
 import gspread
 import logging
 import traceback
+import warnings
 import nest_asyncio
 from google.oauth2.service_account import Credentials
 from datetime import datetime, timedelta, time as dt_time, date
@@ -102,6 +103,9 @@ sys.stderr.reconfigure(line_buffering=True)
 logger = logging.getLogger('yfinance')
 logger.setLevel(logging.CRITICAL)
 logger.disabled = True
+# yfinance 1.9.0 起每次使用 fast_info 都會印淘汰提醒 (功能不受影響)。須放在 import yfinance 之後才有效；
+# 該寫法日後可能被移除，因此 requirements.txt 固定版本，升級前要先確認發行股數仍抓得到。
+warnings.filterwarnings('ignore', message=r".*fast_info.*deprecated", category=DeprecationWarning)
 
 UNIT_LOT = 1000
 

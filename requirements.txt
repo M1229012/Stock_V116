@@ -3,7 +3,7 @@ gspread
 google-auth
 requests
 pandas
-yfinance
+yfinance==1.9.0
 twstock
 lxml
 urllib3
