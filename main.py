@@ -78,6 +78,7 @@ from google.oauth2.service_account import Credentials
 from datetime import datetime, timedelta, time as dt_time, date
 from dateutil.relativedelta import relativedelta
 from zoneinfo import ZoneInfo
+from concurrent.futures import ThreadPoolExecutor
 from workalendar.asia import Taiwan
 
 # Selenium
@@ -2229,6 +2230,150 @@ def get_daytrade_stats_finmind(stock_id, target_date_str):
         return round(td, 2), round(avg_td, 2)
     except: return None, None
 
+# ===========================================================================
+# 當沖佔比：官方整批資料
+# ---------------------------------------------------------------------------
+# get_daytrade_stats_finmind() 每檔要查 2 次 FinMind，全部跑完約 50 分鐘。
+# 證交所 / 櫃買中心每天各有一份「全市場當沖量」與「全市場成交量」，
+# 改抓整批後，計算視窗與公式都和 FinMind 版相同：
+#   最近 15 個日曆天內，取有當沖資料的最後 6 個交易日。
+# 某個市場只要缺任何一天，該市場就整個不採用，改由 FinMind 逐檔備援。
+# ===========================================================================
+DAYTRADE_LOOKBACK_DAYS = 15
+DAYTRADE_FINMIND_BUDGET_SECONDS = 300   # FinMind 逐檔備援的總時間上限，避免整輪被拖到近一小時
+
+
+def _parse_share_count(v):
+    try:
+        return int(str(v).replace(",", "").strip())
+    except ValueError:
+        return None
+
+
+def _extract_share_map(payload, date_nodash, code_field, share_field):
+    """從官方 JSON 取出 {代號: 股數}；日期不符或找不到表格時回傳 None。"""
+    if not isinstance(payload, dict) or str(payload.get("date", "")).replace("/", "") != date_nodash:
+        return None
+    out = {}
+    for table in payload.get("tables", []) or []:
+        fields = [str(x).strip() for x in table.get("fields", []) or []]
+        if code_field not in fields or share_field not in fields:
+            continue
+        code_idx, share_idx = fields.index(code_field), fields.index(share_field)
+        for row in table.get("data", []) or []:
+            if len(row) <= max(code_idx, share_idx):
+                continue
+            shares = _parse_share_count(row[share_idx])
+            if shares is not None:
+                out[str(row[code_idx]).strip()] = shares
+    return out or None
+
+
+def _fetch_twse_daytrade_day(d):
+    date_nodash = d.strftime("%Y%m%d")
+    jobs = [
+        ("dayTrading/TWTB4U", {"selectType": "All"}, "當日沖銷交易成交股數"),
+        ("afterTrading/MI_INDEX", {"type": "ALLBUT0999"}, "成交股數"),
+    ]
+    maps = []
+    for path, extra, share_field in jobs:
+        found = None
+        for host in ("www", "wwwc"):
+            payload = _twse_request_json(
+                f"https://{host}.twse.com.tw/rwd/zh/{path}",
+                params={"date": date_nodash, "response": "json", **extra},
+                referer=f"https://{host}.twse.com.tw/",
+                label=f"TWSE 當沖 {path} {date_nodash}",
+            )
+            found = _extract_share_map(payload, date_nodash, "證券代號", share_field)
+            if found:
+                break
+        if not found:
+            return None
+        maps.append(found)
+    return maps
+
+
+def _fetch_tpex_daytrade_day(d):
+    date_nodash = d.strftime("%Y%m%d")
+    jobs = [
+        ("intraday/stat", {"type": "Daily"}, "證券代號", "當日沖銷交易成交股數"),
+        ("afterTrading/dailyQuotes", {}, "代號", "成交股數"),
+    ]
+    maps = []
+    for path, extra, code_field, share_field in jobs:
+        found = None
+        for attempt in range(3):
+            try:
+                r = requests.get(
+                    f"https://www.tpex.org.tw/www/zh-tw/{path}",
+                    params={"date": d.strftime("%Y/%m/%d"), "response": "json", **extra},
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                        "X-Requested-With": "XMLHttpRequest",
+                        "Referer": "https://www.tpex.org.tw/",
+                    },
+                    timeout=25,
+                    verify=_tpex_get_ca_bundle(),
+                )
+                if r.status_code == 200:
+                    found = _extract_share_map(r.json(), date_nodash, code_field, share_field)
+            except Exception as e:
+                print(f"TPEx 當沖 {path} {date_nodash} 失敗：{type(e).__name__}: {e}")
+            if found:
+                break
+            time.sleep(1 + attempt)
+        if not found:
+            return None
+        maps.append(found)
+    return maps
+
+
+def _collect_market_daytrade(market, fetch_day, days):
+    """回傳 {代號: (當日當沖%, 近6日當沖%)}；缺任何一天就回傳 None。"""
+    history = {}
+    for d in reversed(days):   # 由新到舊：最新一日還沒公布時可以立刻放棄
+        maps = fetch_day(d)
+        if maps is None:
+            print(f"當沖整批資料：{market} {d} 無法取得，{market}改由 FinMind 逐檔備援")
+            return None
+        daytrade_map, volume_map = maps
+        for code, daytrade in daytrade_map.items():
+            if code in volume_map:
+                history.setdefault(code, []).append((daytrade, volume_map[code]))
+
+    stats = {}
+    for code, rows in history.items():
+        last_dt, last_vol = rows[0]
+        recent = rows[:6]
+        sum_dt = sum(x[0] for x in recent)
+        sum_vol = sum(x[1] for x in recent)
+        today_pct = np.float64(last_dt) / last_vol * 100 if last_vol > 0 else 0
+        avg_pct = np.float64(sum_dt) / sum_vol * 100 if sum_vol > 0 else 0
+        stats[code] = (round(today_pct, 2), round(avg_pct, 2))
+    return stats
+
+
+def build_daytrade_stats_map(target_date, cal_dates):
+    """整批計算全市場當沖佔比，回傳 (stats, 是否上市上櫃都完整)。"""
+    first_day = target_date - timedelta(days=DAYTRADE_LOOKBACK_DAYS)
+    days = [d for d in cal_dates if first_day <= d <= target_date]
+    if not days:
+        return {}, False
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        futures = [
+            ex.submit(_collect_market_daytrade, "上市", _fetch_twse_daytrade_day, days),
+            ex.submit(_collect_market_daytrade, "上櫃", _fetch_tpex_daytrade_day, days),
+        ]
+        results = [f.result() for f in futures]
+    stats = {}
+    for found in results:
+        stats.update(found or {})
+    print(f"當沖整批資料：{len(days)} 個交易日、{len(stats)} 檔，耗時 {time.monotonic() - started:.0f} 秒")
+    return stats, all(found is not None for found in results)
+
+
 def fetch_history_data(ticker_code):
     try:
         df = yf.Ticker(ticker_code).history(period="1y", auto_adjust=False)
@@ -3698,6 +3843,42 @@ def main():
     precise_db = load_precise_db_from_sheet(sh)
     rows_stats = []
 
+    # 當沖資料 21:00 後公布。運算日若已是前一交易日 (凌晨或 19:00 前執行)，資料早已公布，
+    # 不能只看現在幾點，否則 23 點那趟算好的當沖佔比會被凌晨那趟清成空白。
+    need_daytrade = IS_AFTER_DAYTRADE or target_trade_date_obj < TARGET_DATE.date()
+    daytrade_executor = ThreadPoolExecutor(max_workers=1)
+    daytrade_future = None
+    if need_daytrade and target_stocks:
+        # 背景抓官方整批當沖，同時主執行緒抓 Yahoo 股價，兩邊互不等待。
+        daytrade_future = daytrade_executor.submit(build_daytrade_stats_map, target_trade_date_obj, safe_cal_dates)
+
+    print(f"抓取 {len(target_stocks)} 檔股價與基本面...")
+    market_data = {}
+    for idx, code in enumerate(target_stocks):
+        code = str(code).replace("'", "").strip()
+        m_type = str(precise_db.get(code, {}).get('market', '上市')).upper()
+        suffix = '.TWO' if any(k in m_type for k in ['上櫃', 'TWO', 'TPEX', 'OTC']) else '.TW'
+        ticker_code = f"{code}{suffix}"
+
+        hist = fetch_history_data(ticker_code)
+        if hist.empty:
+            alt_s = '.TWO' if suffix=='.TW' else '.TW'
+            hist = fetch_history_data(f"{code}{alt_s}")
+            if not hist.empty: ticker_code = f"{code}{alt_s}"
+
+        fund = fetch_stock_fundamental(code, ticker_code, precise_db)
+        market_data[code] = (ticker_code, hist, fund)
+        if (idx+1)%10==0: time.sleep(1)
+
+    daytrade_stats, daytrade_complete = {}, False
+    if daytrade_future is not None:
+        try:
+            daytrade_stats, daytrade_complete = daytrade_future.result()
+        except Exception as e:
+            print(f"當沖整批資料失敗，改由 FinMind 逐檔備援：{type(e).__name__}: {e}")
+    daytrade_executor.shutdown()
+    finmind_spent = 0.0
+
     print(f"掃描 {len(target_stocks)} 檔股票...")
     for idx, code in enumerate(target_stocks):
         code = str(code).replace("'", "").strip()
@@ -3709,11 +3890,6 @@ def main():
             name = official_disposal_status.get("name", "未知")
         else:
             name = "未知"
-
-        db_info = precise_db.get(code, {})
-        m_type = str(db_info.get('market', '上市')).upper()
-        suffix = '.TWO' if any(k in m_type for k in ['上櫃', 'TWO', 'TPEX', 'OTC']) else '.TW'
-        ticker_code = f"{code}{suffix}"
 
         # ===========================================================
         # [核心修正] 近30日熱門統計只依「每日紀錄 + 固定交易日窗」計算
@@ -3813,17 +3989,16 @@ def main():
             est_days_display = "0"
             reason_display = official_disposal_status.get("reason", "官方已公告處置")
 
-        hist = fetch_history_data(ticker_code)
-        if hist.empty:
-            alt_s = '.TWO' if suffix=='.TW' else '.TW'
-            hist = fetch_history_data(f"{code}{alt_s}")
-            if not hist.empty: ticker_code = f"{code}{alt_s}"
-
-        fund = fetch_stock_fundamental(code, ticker_code, precise_db)
+        ticker_code, hist, fund = market_data[code]
 
         dt_today, dt_avg6 = None, None
-        if IS_AFTER_DAYTRADE:
-            dt_today, dt_avg6 = get_daytrade_stats_finmind(code, target_date_str)
+        if need_daytrade:
+            if code in daytrade_stats:
+                dt_today, dt_avg6 = daytrade_stats[code]
+            elif not daytrade_complete and finmind_spent < DAYTRADE_FINMIND_BUDGET_SECONDS:
+                finmind_started = time.monotonic()
+                dt_today, dt_avg6 = get_daytrade_stats_finmind(code, target_date_str)
+                finmind_spent += time.monotonic() - finmind_started
 
         hist_info = f"{len(hist)} 筆，最後 {hist.index[-1].strftime('%Y-%m-%d')}" if not hist.empty else "無資料"
         print(f"  [{idx+1}/{len(target_stocks)}] {code} {name} ({ticker_code}) 歷史股價 {hist_info}")
@@ -3869,7 +4044,6 @@ def main():
             safe(risk['turnover_rate']), safe(risk['pe']), safe(risk['pb']), safe(risk['day_trade_pct'])
         ]
         rows_stats.append(row)
-        if (idx+1)%10==0: time.sleep(1)
 
     if rows_stats:
         print("更新統計表...")
