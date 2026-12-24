@@ -537,6 +537,49 @@ def get_price_rank_info(code, period_str, market):
     except: return "❓ 未知", "數據計算中", "+0.0", "+0.0"
 
 
+_TRADE_CALENDAR = None
+
+
+def load_trade_calendar():
+    """取得前後一段期間的台股交易日 (含未來)，整輪只抓一次；失敗回傳空清單。"""
+    global _TRADE_CALENDAR
+    if _TRADE_CALENDAR is not None:
+        return _TRADE_CALENDAR
+    _TRADE_CALENDAR = []
+    today = datetime.utcnow() + timedelta(hours=8)
+    params = {
+        "dataset": "TaiwanStockTradingDate",
+        "start_date": (today - timedelta(days=10)).strftime("%Y-%m-%d"),
+        "end_date": (today + timedelta(days=60)).strftime("%Y-%m-%d"),
+    }
+    token = os.getenv("FinMind_1", "").strip()
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    for attempt in range(3):
+        try:
+            r = requests.get("https://api.finmindtrade.com/api/v4/data", params=params, headers=headers, timeout=10)
+            if r.status_code == 200:
+                _TRADE_CALENDAR = sorted({datetime.strptime(x["date"], "%Y-%m-%d") for x in r.json().get("data", [])})
+                if _TRADE_CALENDAR:
+                    return _TRADE_CALENDAR
+        except Exception:
+            pass
+        time.sleep(1 + attempt)
+    print("⚠️ 交易日曆抓取失敗，出關日改為只避開週六日，遇國定假日可能不準")
+    return _TRADE_CALENDAR
+
+
+def next_trade_date_after(last_day_dt):
+    """處置最後一日之後的第一個交易日 (恢復正常交易日)，避開週末與國定假日。"""
+    for d in load_trade_calendar():
+        if d > last_day_dt:
+            return d
+    # 日曆抓不到時退回原本算法：只避開週六日。
+    release_dt = last_day_dt + timedelta(days=1)
+    while release_dt.weekday() >= 5:
+        release_dt += timedelta(days=1)
+    return release_dt
+
+
 def check_status_split(sh, releasing_codes, price_map=None):
     try: records = sh.worksheet("近30日熱門統計").get_all_records()
     except: return {'entering': [], 'in_jail': []}
@@ -584,9 +627,7 @@ def check_releasing_stocks(sh, price_map=None, overflow_injail=None):
         last_day_dt = parse_roc_date(row.get('出關日期', ''))
         actual_release_dt = None
         if last_day_dt:
-            actual_release_dt = last_day_dt + timedelta(days=1)
-            if actual_release_dt.weekday() == 5: actual_release_dt += timedelta(days=2)
-            elif actual_release_dt.weekday() == 6: actual_release_dt += timedelta(days=1)
+            actual_release_dt = next_trade_date_after(last_day_dt)
         tw_now = datetime.utcnow() + timedelta(hours=8)
         # 週五~週日產圖時，下一個交易日已跨過週末，倒數整體 +1。
         weekend_shift = 1 if 4 <= tw_now.weekday() <= 6 else 0
