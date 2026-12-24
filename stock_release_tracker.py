@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, date
 from google.oauth2.service_account import Credentials
 from gspread.exceptions import WorksheetNotFound
 from io import StringIO
+from lxml import etree, html as lxml_html
 
 # === 爬蟲相關套件 ===
 from selenium import webdriver
@@ -228,17 +229,43 @@ def get_ticker_list(code, market=""):
     if code and code[0] in ['3', '4', '5', '6', '8']: return [f"{code}.TWO", f"{code}.TW"]
     return [f"{code}.TW", f"{code}.TWO"]
 
+def fetch_institutional_html(url):
+    """用一般請求取得法人買賣超頁面；拿不到有效內容時回傳 None，由呼叫端改用 Selenium。
+
+    瀏覽器會替表格自動補上 <tbody>，pandas 的解析結果會因此不同，
+    所以這裡也補上，讓後續解析與 Selenium 版完全一致。
+    """
+    try:
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}, timeout=15)
+        r.encoding = "big5"
+        if r.status_code != 200 or "外資" not in r.text:
+            return None
+        doc = lxml_html.fromstring(r.text)
+        for table in list(doc.iter("table")):
+            rows = [node for node in table if node.tag == "tr"]
+            if not rows: continue
+            tbody = etree.Element("tbody")
+            table.insert(table.index(rows[0]), tbody)
+            for node in rows: tbody.append(node)
+        return lxml_html.tostring(doc, encoding="unicode")
+    except Exception as e:
+        print(f"⚠️ 法人頁面一般請求失敗，改用瀏覽器: {type(e).__name__}")
+        return None
+
 def get_institutional_data(stock_id, start_date, end_date):
     """爬取法人買賣超 (富邦證券)"""
-    driver = get_driver()
     if isinstance(start_date, datetime): start_date = start_date.strftime("%Y-%m-%d")
     if isinstance(end_date, datetime): end_date = end_date.strftime("%Y-%m-%d")
     
     url = f"https://fubon-ebrokerdj.fbs.com.tw/z/zc/zcl/zcl.djhtm?a={stock_id}&c={start_date}&d={end_date}"
+    driver = None
     try:
-        driver.get(url)
-        time.sleep(1.0)
-        html = driver.page_source
+        html = fetch_institutional_html(url)
+        if html is None:
+            driver = get_driver()
+            driver.get(url)
+            time.sleep(1.0)
+            html = driver.page_source
         tables = pd.read_html(StringIO(html))
         target_df = None
         for df in tables:
@@ -259,7 +286,7 @@ def get_institutional_data(stock_id, start_date, end_date):
         print(f"⚠️ 爬蟲錯誤 {stock_id}: {e}")
         return None
     finally:
-        driver.quit()
+        if driver is not None: driver.quit()
 
 # ============================
 # 📈 [新增] 月線(MA20)回測統計函式
@@ -360,8 +387,12 @@ def get_ma_touch_stats(df, start_date, end_date, pre_pct_val):
     except Exception as e:
         return None
 
-def fetch_stock_data(code, start_date, jail_end_date, market=""):
-    """抓取股價與法人資料"""
+def fetch_stock_data(code, start_date, jail_end_date, market="", finished_inst=None):
+    """抓取股價與法人資料
+
+    finished_inst：{"代號_出關日期": 法人動向}，只含 D+20 已填滿的舊紀錄。
+    這些紀錄的法人動向不會再變，直接沿用、不重新爬取。
+    """
     try:
         fetch_start = start_date - timedelta(days=365)
         fetch_end = jail_end_date + timedelta(days=65) 
@@ -417,8 +448,18 @@ def fetch_stock_data(code, start_date, jail_end_date, market=""):
         
         status = determine_status(pre_pct, in_pct)
 
+        df_after = df[df.index > pd.Timestamp(jail_end_date)]
+        
+        if not df_after.empty:
+            release_date_str = df_after.index[0].strftime("%Y/%m/%d")
+        else:
+            release_date_str = (jail_end_date + timedelta(days=1)).strftime("%Y/%m/%d")
+
         inst_status = "🧊 無明顯動向"
-        if not df_jail.empty and pre_jail_avg_volume > 0:
+        saved_inst = (finished_inst or {}).get(f"{code}_{release_date_str}", "")
+        if saved_inst:
+            inst_status = saved_inst
+        elif not df_jail.empty and pre_jail_avg_volume > 0:
             print(f"  🕷️ 爬取法人資料: {code}...")
             inst_df = get_institutional_data(code, start_date, jail_end_date)
             
@@ -442,13 +483,6 @@ def fetch_stock_data(code, start_date, jail_end_date, market=""):
                 elif is_trust_buy: inst_status = "🔴 投信大買"
                 elif is_foreign_sell: inst_status = "🟢 外資大賣"
                 elif is_trust_sell: inst_status = "🟢 投信大賣"
-
-        df_after = df[df.index > pd.Timestamp(jail_end_date)]
-        
-        if not df_after.empty:
-            release_date_str = df_after.index[0].strftime("%Y/%m/%d")
-        else:
-            release_date_str = (jail_end_date + timedelta(days=1)).strftime("%Y/%m/%d")
 
         post_data = []
         accumulated_pct = 0.0
@@ -561,6 +595,13 @@ def main():
                     else: row_dict[h] = ""
                 existing_map[key] = {'data': row_dict, 'done': bool(d_last)}
 
+    # D+20 已填滿且已有法人動向者，後面不必再爬一次法人資料
+    finished_inst = {
+        key: item['data'].get('法人動向', '')
+        for key, item in existing_map.items()
+        if item['done'] and item['data'].get('法人動向', '') != ""
+    }
+
     processed_list = []
     
     status_order = ["👑 妖股誕生", "🔥 強勢突圍", "🧊 多空膠著", "📉 走勢疲軟", "💀 人去樓空"]
@@ -611,7 +652,7 @@ def main():
         if e_date < one_year_ago: continue 
         if e_date > today: continue 
 
-        result = fetch_stock_data(code, s_date, e_date, market)
+        result = fetch_stock_data(code, s_date, e_date, market, finished_inst)
         
         if not result: continue
             
