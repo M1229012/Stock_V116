@@ -19,8 +19,52 @@ jobs:
       with:
         python-version: '3.11'
         cache: 'pip'
+    - name: Restore font cache
+      uses: actions/cache@v4
+      env:
+        SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
+      with:
+        path: .cache/noto-cjk
+        key: noto-sans-cjk-ttc-${{ runner.os }}-v1
+
+    # 每次執行都是全新的機器，字型不會留著。平常直接從快取還原，
+    # 快取沒有時才從 Ubuntu 軟體庫下載；要重新抓字型時把上面的 v1 改成 v2。
     - name: Install Chinese fonts
-      run: sudo apt-get install -y fonts-noto-cjk fonts-noto-color-emoji
+      run: |
+        FONT_DIR="/usr/share/fonts/opentype/noto"
+        CACHE_DIR=".cache/noto-cjk"
+        REGULAR="NotoSansCJK-Regular.ttc"
+        BOLD="NotoSansCJK-Bold.ttc"
+
+        has_fonts() { test -s "$1/$REGULAR" && test -s "$1/$BOLD"; }
+
+        # 先下載再安裝：逾時只會中斷下載，不會中斷安裝到一半的套件。
+        install_fonts() {
+          sudo timeout 60s apt-get update -qq || return 1
+          sudo timeout 120s apt-get install -y --no-install-recommends --download-only fonts-noto-cjk || return 1
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk || return 1
+          has_fonts "$FONT_DIR"
+        }
+
+        if has_fonts "$CACHE_DIR"; then
+          sudo mkdir -p "$FONT_DIR"
+          sudo cp "$CACHE_DIR/$REGULAR" "$CACHE_DIR/$BOLD" "$FONT_DIR/"
+          echo "✅ 已從快取還原中文字型，不需下載"
+          exit 0
+        fi
+
+        for attempt in 1 2 3 4; do
+          if install_fonts; then
+            mkdir -p "$CACHE_DIR"
+            cp "$FONT_DIR/$REGULAR" "$FONT_DIR/$BOLD" "$CACHE_DIR/"
+            echo "✅ 中文字型安裝完成"
+            exit 0
+          fi
+          echo "⚠️ 中文字型第 $attempt/4 次安裝失敗"
+          sleep $((attempt * 5))
+        done
+        echo "❌ 中文字型無法安裝，停止執行"
+        exit 1
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip

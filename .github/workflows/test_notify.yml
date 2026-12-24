@@ -38,6 +38,16 @@ jobs:
         # 📌 修正：這裡補上了 yfinance，確保機器人有安裝這個套件
         pip install gspread google-auth requests yfinance selenium webdriver_manager lxml matplotlib
 
+    # 每次執行都是全新的機器，字型不會留著。平常直接從快取還原，
+    # 快取沒有時由 notify_discord.py 下載；要重新抓字型時把 v1 改成 v2。
+    - name: Restore font cache
+      uses: actions/cache@v4
+      env:
+        SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
+      with:
+        path: ${{ runner.temp }}/stock_monitor_fonts
+        key: noto-sans-cjk-tc-otf-${{ runner.os }}-v1
+
     - name: Create Service Key
       env:
         GCP_SERVICE_KEY: ${{ secrets.GCP_SERVICE_KEY }}
