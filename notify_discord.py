@@ -143,19 +143,38 @@ CJK_FONT_PATH = None
 CJK_BOLD_FONT_PATH = None
 EMOJI_IMAGE_CACHE = {}
 FONT_DOWNLOAD_DIR = os.path.join(os.getenv("RUNNER_TEMP", "/tmp"), "stock_monitor_fonts")
+FONT_DOWNLOAD_ATTEMPTS = 3
+FONT_DOWNLOAD_LIMIT_SECONDS = 30   # 單次下載的總時間上限 (平常 2~5 秒)
 
 
 def _download_font_if_needed(url, filename):
-    try:
-        os.makedirs(FONT_DOWNLOAD_DIR, exist_ok=True)
-        font_path = os.path.join(FONT_DOWNLOAD_DIR, filename)
-        if os.path.exists(font_path) and os.path.getsize(font_path) > 1024 * 1024:
+    font_path = os.path.join(FONT_DOWNLOAD_DIR, filename)
+    if os.path.exists(font_path) and os.path.getsize(font_path) > 1024 * 1024:
+        return font_path
+
+    # 先寫到暫存檔，完整下載後才改名，避免留下 (並被快取) 不完整的字型。
+    part_path = font_path + ".part"
+    for attempt in range(1, FONT_DOWNLOAD_ATTEMPTS + 1):
+        try:
+            os.makedirs(FONT_DOWNLOAD_DIR, exist_ok=True)
+            started = time.monotonic()
+            # requests 的 timeout 只管多久沒收到資料，總時間要自己算。
+            with requests.get(url, timeout=(10, 10), stream=True) as response:
+                response.raise_for_status()
+                expected = 0 if response.headers.get("Content-Encoding") else int(response.headers.get("Content-Length") or 0)
+                with open(part_path, "wb") as f:
+                    for chunk in response.iter_content(16 * 1024):
+                        f.write(chunk)
+                        if time.monotonic() - started > FONT_DOWNLOAD_LIMIT_SECONDS:
+                            raise TimeoutError(f"超過 {FONT_DOWNLOAD_LIMIT_SECONDS} 秒")
+            size = os.path.getsize(part_path)
+            if size <= 1024 * 1024 or (expected and size != expected):
+                raise ValueError(f"檔案不完整 ({size} bytes)")
+            os.replace(part_path, font_path)
             return font_path
-        response = requests.get(url, timeout=20)
-        if response.status_code == 200 and response.content:
-            with open(font_path, "wb") as f: f.write(response.content)
-            if os.path.getsize(font_path) > 1024 * 1024: return font_path
-    except Exception: pass
+        except Exception as e:
+            print(f"⚠️ 字型 {filename} 第 {attempt}/{FONT_DOWNLOAD_ATTEMPTS} 次下載失敗: {type(e).__name__}: {e}")
+        if attempt < FONT_DOWNLOAD_ATTEMPTS: time.sleep(2 * attempt)
     return None
 
 
@@ -204,7 +223,7 @@ def load_chinese_bold_font():
         CJK_BOLD_FONT_PATH = fallback_path
         return font_manager.FontProperties(fname=fallback_path)
     CJK_BOLD_FONT_PATH = CJK_FONT_PATH
-    return load_chinese_font()
+    return FONT_PROP
 
 
 try: cache_dir = matplotlib.get_cachedir()
@@ -377,13 +396,24 @@ def connect_google_sheets():
     return None
 
 
+DISCORD_SEND_FAILURES = []
+
+
 def send_discord_image(image_buf, content_text=""):
     if not DISCORD_WEBHOOK_URL: return
     try:
         files = {"file": ("chart.png", image_buf, "image/png")}
         data = {"username": "台股處置監控機器人", "avatar_url": "https://cdn-icons-png.flaticon.com/512/2502/2502697.png", "content": content_text}
-        requests.post(DISCORD_WEBHOOK_URL, data=data, files=files)
-    except Exception: pass
+        response = requests.post(DISCORD_WEBHOOK_URL, data=data, files=files, timeout=(10, 60))
+        if response.status_code < 300: return
+        reason = f"HTTP {response.status_code} {response.text[:200]}"
+    except requests.ReadTimeout:
+        reason = "逾時，圖片可能其實已送出"
+    except Exception as e:
+        reason = type(e).__name__   # 例外內容含 Webhook 網址，不可印出
+    # 不自動重發：逾時時圖片可能已送達，重發會洗頻。
+    DISCORD_SEND_FAILURES.append(reason)
+    print(f"❌ Discord 圖片發送失敗: {reason}")
 
 
 def parse_roc_date(date_str):
@@ -1239,6 +1269,8 @@ def draw_injail_image(data, signal_map=None):
 # 🚀 主程式
 # ============================
 def main():
+    if not CJK_FONT_PATH:
+        raise SystemExit("❌ 中文字型無法取得，停止發圖 (否則圖片上的中文會全部變成方塊)，請稍後重新執行")
     sh = connect_google_sheets()
     if not sh: return
     signal_map = load_signal_status_map(sh)
@@ -1284,6 +1316,8 @@ def main():
                 send_discord_image(injail_result)
                 time.sleep(2)
         except Exception as e: print(f"❌ 處置中圖片產生失敗: {e}")
+    if DISCORD_SEND_FAILURES:
+        raise SystemExit(f"❌ 有 {len(DISCORD_SEND_FAILURES)} 張圖片發送失敗，請先看 DC 收到哪些，再決定要不要重新執行")
     print("✅ 完成")
 
 
