@@ -1643,6 +1643,10 @@ def find_bundled_tdcc_snapshot(directory, expected_date=None):
 
 
 def download_tdcc_snapshot(expected_date=None, stock_df=None):
+    # 各入口更新時間不同，OpenAPI 有時比 CSV 慢。還不是本週資料時，再查一份 CSV，取日期較新的。
+    today = datetime.now(TAIPEI_TZ).date()
+    this_monday = (today - timedelta(days=today.weekday())).isoformat()
+    best = None
     failures = []
     for label, url in TDCC_ENDPOINTS:
         log(f"TDCC 嘗試 {label}")
@@ -1651,12 +1655,18 @@ def download_tdcc_snapshot(expected_date=None, stock_df=None):
             frame, data_date, file_type = parse_tdcc_snapshot(response.content)
             require_current_holder_date(data_date, expected_date)
             log(f"TDCC {label} 收到 {file_type}，資料日期 {data_date}，共 {len(frame):,} 列")
-            return (frame if stock_df is None else build_tdcc_history(frame, data_date, stock_df)), data_date
+            if best is None or data_date > best[1]:
+                best = (frame if stock_df is None else build_tdcc_history(frame, data_date, stock_df)), data_date
+            if expected_date or data_date >= this_monday or file_type == "CSV":
+                break
+            log(f"TDCC {label} 還不是本週資料，再查其他入口有沒有更新的")
         except (requests.exceptions.RequestException, ValueError, RuntimeError) as error:
             reason = f"{label}：{error}"
             failures.append(reason)
             log(f"TDCC {reason}")
-    raise RuntimeError("；".join(failures))
+    if best is None:
+        raise RuntimeError("；".join(failures))
+    return best
 
 
 def build_tdcc_history(snapshot, data_date, stock_df):
