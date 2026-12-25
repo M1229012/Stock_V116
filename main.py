@@ -209,7 +209,8 @@ IS_AFTER_DAYTRADE = TARGET_DATE.time() >= DAYTRADE_PUBLISH_TIME
 #   - 還沒公布就每 2 分鐘再查一次，最晚等到 20:30；仍未公布則停止並標紅，不更新試算表。
 # 判斷依據：交易日兩個市場都不會是 0 檔，未公布時官方回傳 0 檔。
 #
-# 結束時 GitHub 顯示綠色 = 當日資料完整，可以推播；紅色 = 不完整，請先不要推播。
+# 結束時 GitHub 顯示綠色 = 當日資料完整，可以發 DC；紅色 = 不完整，
+# 執行紀錄最後一行會寫「可以發 DC，但哪部分可能不準」或「不要發 DC」。
 ANNOUNCE_CHECK_START = dt_time(18, 0)
 ANNOUNCE_WAIT_DEADLINE = dt_time(20, 30)
 ANNOUNCE_POLL_SECONDS = 120
@@ -217,7 +218,7 @@ ANNOUNCE_CONFIRM_SECONDS = 60
 PRICE_RETRY_WAIT_SECONDS = 30
 
 TODAY_ANNOUNCED = False   # 已確認當日公告公布完成，不再受 SAFE_CRAWL_TIME 限制
-RUN_PROBLEMS = []         # 影響資料完整的問題；結束時有任何一項就標紅
+RUN_PROBLEMS = []         # 影響資料完整的問題 (說明, 仍可發 DC 時的提醒)；結束時有任何一項就標紅
 
 MAX_BACKFILL_TRADING_DAYS = 40
 VERIFY_RECENT_DAYS = 2
@@ -431,22 +432,29 @@ def get_ticker_suffix(market_type):
     if any(k in m for k in keywords): return '.TWO'
     return '.TW'
 
-def report_problem(message):
-    """記錄會讓當日資料不完整的問題，結束時由 finish_run() 統一標紅。"""
+def report_problem(message, dc_note=""):
+    """記錄會讓當日資料不完整的問題，結束時由 finish_run() 統一標紅。
+
+    dc_note 填「圖片哪部分可能不準」代表仍可發 DC；沒有填就是不要發。
+    """
     print(f"❌ {message}")
-    RUN_PROBLEMS.append(message)
+    RUN_PROBLEMS.append((message, dc_note))
 
 def finish_run(target_date_str):
-    if RUN_PROBLEMS:
-        raise SystemExit(
-            f"❌ {target_date_str} 資料不完整，請先不要推播：\n  - " + "\n  - ".join(RUN_PROBLEMS)
-        )
-    print(f"✅ {target_date_str} 資料完整，可以推播")
+    if not RUN_PROBLEMS:
+        print(f"✅ {target_date_str} 資料完整，可以發 DC")
+        return
+    lines = [f"❌ {target_date_str} 資料不完整："] + [f"  - {message}" for message, _ in RUN_PROBLEMS]
+    if all(note for _, note in RUN_PROBLEMS):
+        lines.append("⚠️ 可以發 DC，但" + "；".join(dict.fromkeys(note for _, note in RUN_PROBLEMS)))
+    else:
+        lines.append("⛔ 不要發 DC，請重新執行")
+    raise SystemExit("\n".join(lines))
 
 def connect_google_sheets():
     """連線正式試算表；連不上就停止並標紅，不另外建立同名的空白檔案。"""
     if not os.path.exists("service_key.json"):
-        raise SystemExit("❌ 找不到 service_key.json，停止更新")
+        raise SystemExit("❌ 找不到 service_key.json，停止更新\n⛔ 不要發 DC，Sheet 還是上一次的資料")
     for attempt in range(4):
         try:
             gc = gspread.service_account(filename="service_key.json")
@@ -454,7 +462,7 @@ def connect_google_sheets():
         except Exception as e:
             print(f"Google Sheet 連線失敗 ({attempt + 1}/4)：{type(e).__name__}")
             time.sleep(5 * (attempt + 1))
-    raise SystemExit("❌ Google Sheet 連線失敗，停止更新")
+    raise SystemExit("❌ Google Sheet 連線失敗，停止更新\n⛔ 不要發 DC，Sheet 還是上一次的資料，請重新執行")
 
 def replace_sheet_rows(ws, rows, label):
     """整張表重寫後讀回核對列數；失敗會重試，仍不完整就記為問題。"""
@@ -1925,7 +1933,10 @@ def wait_for_today_announcements(cal_dates):
             TODAY_ANNOUNCED = True
             return
         if now >= deadline:
-            raise SystemExit(f"❌ 等到 {now.strftime('%H:%M')} 仍無法確認 {today} 注意股公布完成，停止更新，請先不要推播")
+            raise SystemExit(
+                f"❌ 等到 {now.strftime('%H:%M')} 仍無法確認 {today} 注意股公布完成，停止更新\n"
+                "⛔ 不要發 DC，Sheet 還是上一次的資料，請晚點重新執行"
+            )
         previous = current if published else None
         time.sleep(ANNOUNCE_CONFIRM_SECONDS if published else ANNOUNCE_POLL_SECONDS)
 
@@ -3606,7 +3617,7 @@ def fetch_twse_jail_90d_requests(s_date, e_date):
         if not df_fallback.empty:
             clean_data.extend(df_fallback.to_dict("records"))
         else:
-            report_problem(f"上市處置名單 {failed_start} ~ {failed_end} 抓取失敗")
+            report_problem(f"上市處置名單 {failed_start} ~ {failed_end} 抓取失敗", "可能漏掉上市新公告的處置股")
 
     # OpenAPI 再補目前官方公布的處置資料，避免近期新公告剛好落在失敗區段。
     if failed_chunks:
@@ -3645,8 +3656,8 @@ def run_jail_crawler_pipeline_sync():
         time.sleep(5 * (attempt + 1))
     df_twse = fetch_twse_jail_90d_requests(start_date, end_date)
     # 查詢範圍長達半年，任一市場都不可能是 0 筆。
-    if df_tpex.empty: report_problem("上櫃處置名單抓取失敗")
-    if df_twse.empty: report_problem("上市處置名單抓取失敗")
+    if df_tpex.empty: report_problem("上櫃處置名單抓取失敗", "可能漏掉上櫃新公告的處置股")
+    if df_twse.empty: report_problem("上市處置名單抓取失敗", "可能漏掉上市新公告的處置股")
 
     all_dfs = []
     if not df_tpex.empty: all_dfs.append(df_tpex)
@@ -3885,7 +3896,7 @@ def main():
             technical_rows = build_jail_technical_tracking_rows(stock_latest_end, releasing_codes_map, today_date)
             upsert_jail_technical_tracking_sheet(sh, technical_rows)
         except Exception as e:
-            report_problem(f"處置股技術追蹤更新失敗：{type(e).__name__}: {e}")
+            report_problem(f"處置股技術追蹤更新失敗：{type(e).__name__}: {e}", "回測訊號的顏色可能是舊的或沒有")
             traceback.print_exc()
 
     except Exception as e:
@@ -4006,7 +4017,10 @@ def main():
         no_price = codes_without_target_price()
     # 暫停交易或 Yahoo 沒收錄的個股本來就沒有當日股價，少量缺漏只列出不標紅。
     if len(no_price) > max(5, len(market_data) * 0.05):
-        report_problem(f"{len(no_price)}/{len(market_data)} 檔抓不到 {target_date_str} 股價")
+        report_problem(
+            f"{len(no_price)}/{len(market_data)} 檔抓不到 {target_date_str} 股價",
+            "圖上的漲跌和離月線可能也會缺，先用測試推播看一下",
+        )
     elif no_price:
         print(f"沒有 {target_date_str} 股價 (可能暫停交易)：{'、'.join(no_price)}")
 
@@ -4194,5 +4208,12 @@ def main():
 
     finish_run(target_date_str)
 
+def run():
+    try:
+        main()
+    except Exception as e:
+        traceback.print_exc()
+        raise SystemExit(f"❌ 執行中斷：{type(e).__name__}: {e}\n⛔ 不要發 DC，Sheet 可能只更新到一半，請重新執行")
+
 if __name__ == "__main__":
-    main()
+    run()
