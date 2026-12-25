@@ -201,6 +201,24 @@ IS_NIGHT_RUN = TARGET_DATE.hour >= 20
 IS_AFTER_SAFE = TARGET_DATE.time() >= SAFE_CRAWL_TIME
 IS_AFTER_DAYTRADE = TARGET_DATE.time() >= DAYTRADE_PUBLISH_TIME
 
+# ==========================================
+# 當日公告確認與執行結果
+# ==========================================
+# 交易日 18:00 後執行時，會先確認上市、上櫃當日注意股都已公布，才開始更新：
+#   - 兩邊都查得到，且隔 60 秒再查名單沒有變動，才算公布完成 (避免只抓到一半)。
+#   - 還沒公布就每 2 分鐘再查一次，最晚等到 20:30；仍未公布則停止並標紅，不更新試算表。
+# 判斷依據：交易日兩個市場都不會是 0 檔，未公布時官方回傳 0 檔。
+#
+# 結束時 GitHub 顯示綠色 = 當日資料完整，可以推播；紅色 = 不完整，請先不要推播。
+ANNOUNCE_CHECK_START = dt_time(18, 0)
+ANNOUNCE_WAIT_DEADLINE = dt_time(20, 30)
+ANNOUNCE_POLL_SECONDS = 120
+ANNOUNCE_CONFIRM_SECONDS = 60
+PRICE_RETRY_WAIT_SECONDS = 30
+
+TODAY_ANNOUNCED = False   # 已確認當日公告公布完成，不再受 SAFE_CRAWL_TIME 限制
+RUN_PROBLEMS = []         # 影響資料完整的問題；結束時有任何一項就標紅
+
 MAX_BACKFILL_TRADING_DAYS = 40
 VERIFY_RECENT_DAYS = 2
 
@@ -413,14 +431,48 @@ def get_ticker_suffix(market_type):
     if any(k in m for k in keywords): return '.TWO'
     return '.TW'
 
+def report_problem(message):
+    """記錄會讓當日資料不完整的問題，結束時由 finish_run() 統一標紅。"""
+    print(f"❌ {message}")
+    RUN_PROBLEMS.append(message)
+
+def finish_run(target_date_str):
+    if RUN_PROBLEMS:
+        raise SystemExit(
+            f"❌ {target_date_str} 資料不完整，請先不要推播：\n  - " + "\n  - ".join(RUN_PROBLEMS)
+        )
+    print(f"✅ {target_date_str} 資料完整，可以推播")
+
 def connect_google_sheets():
-    try:
-        if not os.path.exists("service_key.json"): return None, None
-        gc = gspread.service_account(filename="service_key.json")
-        try: sh = gc.open(SHEET_NAME)
-        except: sh = gc.create(SHEET_NAME)
-        return sh, None
-    except: return None, None
+    """連線正式試算表；連不上就停止並標紅，不另外建立同名的空白檔案。"""
+    if not os.path.exists("service_key.json"):
+        raise SystemExit("❌ 找不到 service_key.json，停止更新")
+    for attempt in range(4):
+        try:
+            gc = gspread.service_account(filename="service_key.json")
+            return gc.open(SHEET_NAME), None
+        except Exception as e:
+            print(f"Google Sheet 連線失敗 ({attempt + 1}/4)：{type(e).__name__}")
+            time.sleep(5 * (attempt + 1))
+    raise SystemExit("❌ Google Sheet 連線失敗，停止更新")
+
+def replace_sheet_rows(ws, rows, label):
+    """整張表重寫後讀回核對列數；失敗會重試，仍不完整就記為問題。"""
+    reason = ""
+    for attempt in range(4):
+        try:
+            ws.clear()
+            ws.append_rows(rows, value_input_option='USER_ENTERED')
+            written = len(ws.get_all_values())
+            if written == len(rows):
+                return True
+            reason = f"應有 {len(rows)} 列，實際 {written} 列"
+        except Exception as e:
+            reason = f"{type(e).__name__}: {e}"
+        print(f"「{label}」寫入未完成 ({attempt + 1}/4)：{reason}")
+        time.sleep(5 * (attempt + 1))
+    report_problem(f"「{label}」寫入不完整：{reason}")
+    return False
 
 def get_or_create_ws(sh, title, headers=None, rows=5000, cols=20):
     need_cols = max(cols, len(headers) if headers else 0)
@@ -1822,6 +1874,62 @@ def fetch_tpex_attention_rows(date_obj, date_str):
 
     print("TPEx 三次重試皆失敗，最後錯誤：" + "；".join(errors[-6:]))
     return None
+def _probe_today_notices(d):
+    """各查一次官方當日注意股，回傳 (上市代號, 上櫃代號)；未公布或查詢失敗為空集合。"""
+    d_str, nodash, roc = d.strftime("%Y-%m-%d"), d.strftime("%Y%m%d"), _tpex_to_roc_slash(d)
+    twse, tpex = set(), set()
+    for host in ("www", "wwwc"):
+        payload = _twse_request_json(
+            f"https://{host}.twse.com.tw/rwd/zh/announcement/notice",
+            params={"response": "json", "startDate": nodash, "endDate": nodash, "stockNo": "",
+                    "querytype": "1", "selectType": "", "sortKind": "STKNO"},
+            referer=f"https://{host}.twse.com.tw/zh/announcement/notice.html",
+            label=f"TWSE 公布確認 {d_str}",
+        )
+        if payload is not None:
+            twse = {r["代號"] for r in _twse_parse_notice_payload(payload, d, d_str) or []}
+            break
+    url = "https://www.tpex.org.tw/www/zh-tw/bulletin/attention"
+    try:
+        r = requests.post(
+            url,
+            data={"startDate": roc, "endDate": roc, "response": "json"},
+            headers={"User-Agent": "Mozilla/5.0", "Referer": url, "X-Requested-With": "XMLHttpRequest"},
+            timeout=12,
+            verify=_tpex_get_ca_bundle(),
+        )
+        tpex = {x["代號"] for x in _tpex_parse_rows_from_json(r.json(), d, d_str)[0] or []}
+    except Exception as e:
+        print(f"TPEx 公布確認 {d_str} 失敗：{type(e).__name__}")
+    return twse, tpex
+
+
+def wait_for_today_announcements(cal_dates):
+    """交易日 18:00 後執行時，等上市、上櫃當日注意股都公布完成才往下走。"""
+    global TARGET_DATE, TODAY_ANNOUNCED
+    today = TARGET_DATE.date()
+    if not cal_dates or cal_dates[-1] != today or TARGET_DATE.time() < ANNOUNCE_CHECK_START:
+        return
+
+    # 較晚才開始的執行也至少留 10 分鐘，避免官網暫時連不上就直接判定未公布。
+    deadline = max(datetime.combine(today, ANNOUNCE_WAIT_DEADLINE, tzinfo=TW_TZ), TARGET_DATE + timedelta(minutes=10))
+    previous = None
+    while True:
+        current = _probe_today_notices(today)
+        now = datetime.now(TW_TZ)
+        published = all(current)
+        print(f"{now.strftime('%H:%M:%S')} 當日注意股：上市 {len(current[0])} 檔、上櫃 {len(current[1])} 檔")
+        if published and current == previous:
+            print(f"✅ {today} 注意股已公布完成，開始更新")
+            TARGET_DATE = now
+            TODAY_ANNOUNCED = True
+            return
+        if now >= deadline:
+            raise SystemExit(f"❌ 等到 {now.strftime('%H:%M')} 仍無法確認 {today} 注意股公布完成，停止更新，請先不要推播")
+        previous = current if published else None
+        time.sleep(ANNOUNCE_CONFIRM_SECONDS if published else ANNOUNCE_POLL_SECONDS)
+
+
 def get_daily_data(date_obj):
     date_str = date_obj.strftime("%Y-%m-%d")
 
@@ -1916,7 +2024,7 @@ def backfill_daily_logs(sh, ws_log, cal_dates, target_trade_date_obj):
     for d in dates_to_check:
         d_str = d.strftime("%Y-%m-%d")
 
-        if d == TARGET_DATE.date() and TARGET_DATE.time() < SAFE_CRAWL_TIME: continue
+        if d == TARGET_DATE.date() and TARGET_DATE.time() < SAFE_CRAWL_TIME and not TODAY_ANNOUNCED: continue
 
         log_cnt = int(date_counts.get(d_str, 0))
         st_cnt = status_cnt.get(d_str, None)
@@ -2037,7 +2145,7 @@ def refresh_recent_daily_log_clauses(ws_log, cal_dates, target_trade_date_obj):
 
     for d in refresh_dates:
         d_str = d.strftime("%Y-%m-%d")
-        if d == TARGET_DATE.date() and TARGET_DATE.time() < SAFE_CRAWL_TIME:
+        if d == TARGET_DATE.date() and TARGET_DATE.time() < SAFE_CRAWL_TIME and not TODAY_ANNOUNCED:
             continue
 
         data = get_daily_data(d)
@@ -3497,6 +3605,8 @@ def fetch_twse_jail_90d_requests(s_date, e_date):
         df_fallback = fetch_twse_selenium_90d(failed_start, failed_end)
         if not df_fallback.empty:
             clean_data.extend(df_fallback.to_dict("records"))
+        else:
+            report_problem(f"上市處置名單 {failed_start} ~ {failed_end} 抓取失敗")
 
     # OpenAPI 再補目前官方公布的處置資料，避免近期新公告剛好落在失敗區段。
     if failed_chunks:
@@ -3529,8 +3639,14 @@ def run_jail_crawler_pipeline_sync():
     print(f"啟動全市場處置股抓取 (TWSE: 官方 JSON + Selenium 備援 / TPEx: Requests)")
     print(f"搜尋範圍 (含未來預告): {start_date} ~ {end_date}")
 
-    df_tpex = fetch_tpex_jail_90d_requests(start_date, end_date)
+    for attempt in range(3):
+        df_tpex = fetch_tpex_jail_90d_requests(start_date, end_date)
+        if not df_tpex.empty: break
+        time.sleep(5 * (attempt + 1))
     df_twse = fetch_twse_jail_90d_requests(start_date, end_date)
+    # 查詢範圍長達半年，任一市場都不可能是 0 筆。
+    if df_tpex.empty: report_problem("上櫃處置名單抓取失敗")
+    if df_twse.empty: report_problem("上市處置名單抓取失敗")
 
     all_dfs = []
     if not df_tpex.empty: all_dfs.append(df_tpex)
@@ -3589,7 +3705,8 @@ def run_jail_crawler_pipeline_sync():
 # ============================
 def main():
     sh, _ = connect_google_sheets()
-    if not sh: return
+    cal_dates = get_official_trading_calendar(240)
+    wait_for_today_announcements(cal_dates)
 
     print("\n" + "="*50)
     print("啟動額外任務：抓取近 90 日處置股清單 (含未來處置)...")
@@ -3755,14 +3872,12 @@ def main():
         sheet_title_release = "即將出關監控"
         cols_release = export_cols + ["剩餘天數", "出關日期"]
         ws_release = get_or_create_ws(sh, sheet_title_release, headers=cols_release)
-        ws_release.clear()
 
         if releasing_rows:
-            ws_release.append_row(cols_release, value_input_option='USER_ENTERED')
-            ws_release.append_rows(releasing_rows, value_input_option='USER_ENTERED')
-            print(f"已寫入 {len(releasing_rows)} 檔至「{sheet_title_release}」")
+            if replace_sheet_rows(ws_release, [cols_release] + releasing_rows, sheet_title_release):
+                print(f"已寫入 {len(releasing_rows)} 檔至「{sheet_title_release}」")
         else:
-            ws_release.append_row([f"目前無 {RELEASE_ALERT_TRADING_DAYS} 日內即將出關股票"], value_input_option='USER_ENTERED')
+            replace_sheet_rows(ws_release, [[f"目前無 {RELEASE_ALERT_TRADING_DAYS} 日內即將出關股票"]], sheet_title_release)
             print("目前無符合條件的即將出關股。")
 
         try:
@@ -3770,21 +3885,19 @@ def main():
             technical_rows = build_jail_technical_tracking_rows(stock_latest_end, releasing_codes_map, today_date)
             upsert_jail_technical_tracking_sheet(sh, technical_rows)
         except Exception as e:
-            print(f"處置股技術追蹤更新失敗: {e}")
+            report_problem(f"處置股技術追蹤更新失敗：{type(e).__name__}: {e}")
             traceback.print_exc()
 
     except Exception as e:
-        print(f"處置股爬蟲或處理任務失敗: {e}")
+        report_problem(f"處置股名單更新失敗：{type(e).__name__}: {e}")
         traceback.print_exc()
 
     update_market_monitoring_log(sh)
 
-    cal_dates = get_official_trading_calendar(240)
-
     target_trade_date_obj = cal_dates[-1]
     is_today_trade = (target_trade_date_obj == TARGET_DATE.date())
 
-    if is_today_trade and (not IS_AFTER_SAFE) and len(cal_dates) >= 2:
+    if is_today_trade and (not IS_AFTER_SAFE) and (not TODAY_ANNOUNCED) and len(cal_dates) >= 2:
         print(f"現在時間 {TARGET_DATE.strftime('%H:%M')} 早於 {SAFE_CRAWL_TIME}，且日曆包含今日，切換為 T-1 模式。")
         target_trade_date_obj = cal_dates[-2]
 
@@ -3808,6 +3921,11 @@ def main():
     for _, r in df_log.iterrows():
         key = (str(r['代號']), str(r['日期']))
         clause_map[key] = merge_clause_text(clause_map.get(key,""), str(r['觸犯條款']))
+
+    official_codes = {str(r.get('代號', '')).replace("'", "").strip() for r in _DAILY_NOTICE_CACHE.get(target_date_str, [])}
+    missing_codes = sorted(c for c in official_codes if (c, target_date_str) not in clause_map)
+    if missing_codes:
+        report_problem(f"「每日紀錄」少了 {target_date_str} 的 {len(missing_codes)} 檔注意股：{'、'.join(missing_codes[:10])}")
 
     safe_cal_dates = [d for d in cal_dates if d <= target_trade_date_obj]
 
@@ -3873,6 +3991,24 @@ def main():
         fund = fetch_stock_fundamental(code, ticker_code, precise_db)
         market_data[code] = (ticker_code, hist, fund)
         if (idx+1)%10==0: time.sleep(1)
+
+    def codes_without_target_price():
+        return [c for c, (_, h, _) in market_data.items() if h.empty or h.index[-1].date() < target_trade_date_obj]
+
+    no_price = codes_without_target_price()
+    if no_price:
+        print(f"{len(no_price)} 檔還沒有 {target_date_str} 股價，{PRICE_RETRY_WAIT_SECONDS} 秒後重抓")
+        time.sleep(PRICE_RETRY_WAIT_SECONDS)
+        for code in no_price:
+            ticker_code, _, fund = market_data[code]
+            hist = fetch_history_data(ticker_code)
+            if not hist.empty: market_data[code] = (ticker_code, hist, fund)
+        no_price = codes_without_target_price()
+    # 暫停交易或 Yahoo 沒收錄的個股本來就沒有當日股價，少量缺漏只列出不標紅。
+    if len(no_price) > max(5, len(market_data) * 0.05):
+        report_problem(f"{len(no_price)}/{len(market_data)} 檔抓不到 {target_date_str} 股價")
+    elif no_price:
+        print(f"沒有 {target_date_str} 股價 (可能暫停交易)：{'、'.join(no_price)}")
 
     daytrade_stats, daytrade_complete = {}, False
     if daytrade_future is not None:
@@ -4052,10 +4188,11 @@ def main():
     if rows_stats:
         print("更新統計表...")
         ws_stats = get_or_create_ws(sh, "近30日熱門統計", headers=STATS_HEADERS)
-        ws_stats.clear()
-        ws_stats.append_row(STATS_HEADERS, value_input_option='USER_ENTERED')
-        ws_stats.append_rows(rows_stats, value_input_option='USER_ENTERED')
-        print("完成")
+        replace_sheet_rows(ws_stats, [STATS_HEADERS] + rows_stats, "近30日熱門統計")
+    else:
+        report_problem("近30日熱門統計沒有任何股票")
+
+    finish_run(target_date_str)
 
 if __name__ == "__main__":
     main()
